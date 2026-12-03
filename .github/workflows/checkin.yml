@@ -1,0 +1,529 @@
+name: MoonEP Checkin
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moonep-checkin-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare checkin inputs
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 20
+    outputs:
+      build_version: ${{ steps.run-metadata.outputs.version }}
+      test_suites_revision: ${{ steps.test-inputs.outputs.revision }}
+    env:
+      TEST_SUITES_REVISION: da794df801726b043f8af3e722299a36420a87b0
+      EXPECTED_CSV_SHA256: f117988725a0a1efa8d2ca3692a2db81ad5194ad9a666d3ab8ab56c21d0f9ef5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          path: MoonEP
+          persist-credentials: false
+
+      - name: Prepare run metadata
+        id: run-metadata
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from datetime import datetime, timedelta, timezone
+
+          stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d%H%M%S")
+          version = f"comm-{stamp}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+          print(f"Build and test version: {version}")
+          PY
+
+      - name: Validate native CSV and case commands
+        id: test-inputs
+        run: |
+          set -euo pipefail
+          python3 -S -B MoonEP/.github/xtest/run_moonep_cases.py \
+            --csv MoonEP/.github/xtest/MoonEP_test_suites/csv/perf/perf_890P_SHM_single_node_plan.csv \
+            --suite-root MoonEP/.github/xtest/MoonEP_test_suites/v2 \
+            --expected-cases 1 \
+            --expected-csv-sha256 "${EXPECTED_CSV_SHA256}" \
+            --moonep-revision "${GITHUB_SHA}" \
+            --test-suites-revision "${TEST_SUITES_REVISION}" \
+            --build-version "${{ steps.run-metadata.outputs.version }}" \
+            --validate-only
+          echo "revision=${TEST_SUITES_REVISION}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: MoonEP CUDA-free (Ubuntu 24.04, Python 3.12)
+    needs: prepare
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 360
+    outputs:
+      artifact_sha256: ${{ steps.artifact.outputs.sha256 }}
+    env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
+      source_home: /workspace/source/MoonEP
+      build_output: /workspace/source/output
+      MAX_JOBS: '8'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: MoonEP
+          persist-credentials: false
+
+      - name: Reset output directory
+        run: |
+          set -euo pipefail
+          rm -rf "${GITHUB_WORKSPACE}/output" 2>/dev/null || sudo -n rm -rf "${GITHUB_WORKSPACE}/output"
+          mkdir -p "${GITHUB_WORKSPACE}/output/dist"
+
+      - name: Pull build image
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if docker pull "${IMAGE}"; then
+              exit 0
+            fi
+            echo "::warning::docker pull failed (attempt ${attempt}/3)"
+            sleep 30
+          done
+          echo "::error::could not pull ${IMAGE}"
+          exit 1
+
+      - name: Build CUDA-free wheel
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/build-cuda-free.sh" <<'INSIDE'
+          set -eo pipefail
+          trap 'chown -R "${HOST_UID}:${HOST_GID}" /workspace/source 2>/dev/null || true' EXIT
+          export PIP_INDEX_URL="https://download.t-head.cn/artifactory/api/pypi/pypi_index/simple/"
+          test -f /usr/local/PPU_SDK/envsetup.sh
+          source /usr/local/PPU_SDK/envsetup.sh
+          test -f "${PCCL_HOME}/lib/libpccl.so"
+          cd "${source_home}"
+          python -m pip install 'packaging>=22'
+          bash ./install.sh
+          cp dist/moonep-*.whl "${build_output}/dist/"
+          INSIDE
+          docker run --rm \
+            --user root \
+            -v "${GITHUB_WORKSPACE}:/workspace/source" \
+            -v "${RUNNER_TEMP}/build-cuda-free.sh:/tmp/build-cuda-free.sh:ro" \
+            -w /workspace/source \
+            -e source_home \
+            -e build_output \
+            -e MAX_JOBS \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            "${IMAGE}" \
+            bash /tmp/build-cuda-free.sh
+
+      - name: Verify and stage artifact
+        id: artifact
+        run: |
+          set -euo pipefail
+          mapfile -t wheels < <(find "${GITHUB_WORKSPACE}/output/dist" -maxdepth 1 -type f -name 'moonep-*.whl' -print)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one MoonEP wheel, found ${#wheels[@]}"
+            find "${GITHUB_WORKSPACE}/output" -maxdepth 2 -type f -print
+            exit 1
+          fi
+          python3 - "${wheels[0]}" <<'PY'
+          import sys
+          import zipfile
+
+          wheel = sys.argv[1]
+          with zipfile.ZipFile(wheel) as archive:
+              bad_member = archive.testzip()
+              if bad_member is not None:
+                  raise SystemExit(f"corrupt wheel member: {bad_member}")
+              names = archive.namelist()
+              if not any(name.startswith("moonep/_C") and name.endswith(".so") for name in names):
+                  raise SystemExit("wheel does not contain the compiled moonep._C extension")
+              if not any(name.startswith("moonep/include/moonep/impls/") and name.endswith(".cuh") for name in names):
+                  raise SystemExit("wheel does not contain the runtime JIT headers")
+              if not any(name.endswith(".dist-info/METADATA") for name in names):
+                  raise SystemExit("wheel does not contain package metadata")
+          PY
+          mkdir -p "${GITHUB_WORKSPACE}/output/artifact"
+          cp "${wheels[0]}" "${GITHUB_WORKSPACE}/output/artifact/"
+          cd "${GITHUB_WORKSPACE}/output/artifact"
+          sha256sum ./*.whl > SHA256SUMS
+          read -r wheel_sha256 _ < SHA256SUMS
+          echo "sha256=${wheel_sha256}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "repository=${GITHUB_REPOSITORY}"
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF_NAME}"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "run_attempt=${GITHUB_RUN_ATTEMPT}"
+            echo "version=${{ needs.prepare.outputs.build_version }}"
+            echo "build_mode=cuda-free"
+            echo "image=${IMAGE}"
+            echo "wheel_sha256=${wheel_sha256}"
+          } > build-info.txt
+          ls -lh
+
+      - name: Upload CUDA-free wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: moonep-cuda-free-ubuntu2404-py312
+          path: output/artifact
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+
+      - name: Write build summary
+        run: |
+          {
+            echo '### MoonEP CUDA-free artifact'
+            echo
+            echo '- Artifact: `moonep-cuda-free-ubuntu2404-py312`'
+            echo '- Version: `${{ needs.prepare.outputs.build_version }}`'
+            echo '- Commit: `'"${GITHUB_SHA}"'`'
+            echo '- Contents: one Python wheel, `SHA256SUMS`, and `build-info.txt`'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  test:
+    name: Test CUDA-free wheel
+    needs: [prepare, build]
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 30
+    env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
+      BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+    steps:
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: moonep-cuda-free-ubuntu2404-py312
+          path: output/test-artifact
+
+      - name: Test built wheel
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE}/output/test-artifact"
+          sha256sum -c SHA256SUMS
+          grep -Fx "version=${BUILD_VERSION}" build-info.txt
+          mapfile -t wheels < <(find . -maxdepth 1 -type f -name 'moonep-*.whl' -print)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one downloaded MoonEP wheel, found ${#wheels[@]}"
+            exit 1
+          fi
+          cat > "${RUNNER_TEMP}/test-cuda-free.sh" <<'INSIDE'
+          set -euo pipefail
+          source /usr/local/PPU_SDK/envsetup.sh
+          test -f "${PCCL_HOME}/lib/libpccl.so"
+          python -m pip install --no-deps --no-index --force-reinstall /workspace/artifact/moonep-*.whl
+          cd /tmp
+          python - <<'PY'
+          from pathlib import Path
+          import moonep
+          import moonep._C as extension
+
+          assert moonep.Buffer is not None
+          assert moonep.MoonEPCommPlan is not None
+          assert extension.__file__.endswith('.so')
+          headers = Path(moonep.__file__).parent / 'include' / 'moonep' / 'impls'
+          assert any(headers.glob('*.cuh'))
+          print(f'MoonEP imported from {moonep.__file__}')
+          print(f'Compiled extension: {extension.__file__}')
+          PY
+          INSIDE
+          docker run --rm \
+            --user root \
+            -v "${GITHUB_WORKSPACE}/output/test-artifact:/workspace/artifact:ro" \
+            -v "${RUNNER_TEMP}/test-cuda-free.sh:/tmp/test-cuda-free.sh:ro" \
+            -w /tmp \
+            "${IMAGE}" \
+            bash /tmp/test-cuda-free.sh
+
+  xtest:
+    name: Checkin hardware case (m890p)
+    needs: [prepare, build, test]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 750
+    defaults:
+      run:
+        shell: bash
+    env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
+      TEST_SUITES_REVISION: ${{ needs.prepare.outputs.test_suites_revision }}
+      TEST_CSV: perf_890P_SHM_single_node_plan.csv
+      EXPECTED_CASES: '1'
+      EXPECTED_CSV_SHA256: f117988725a0a1efa8d2ca3692a2db81ad5194ad9a666d3ab8ab56c21d0f9ef5
+      EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
+      BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      CARDS_PER_NODE: '8'
+      NODE_SELECTOR: board-type=ZW-M890P,nic-type=cx8
+      RESULT_NAS_ROOT: /wl_nas/devops/moonep-checkin-${{ github.run_id }}-${{ github.run_attempt }}/m890p-single-node
+    steps:
+      - name: Ensure Python is available in the job container
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3
+          fi
+          python3 --version
+
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          path: MoonEP
+          persist-credentials: false
+
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: moonep-cuda-free-ubuntu2404-py312
+          path: output/test-artifact
+
+      - name: Validate source, wheel and native CSV
+        run: |
+          set -euo pipefail
+          test "$(git -C MoonEP rev-parse HEAD)" = "${GITHUB_SHA}"
+          cd output/test-artifact
+          sha256sum -c SHA256SUMS
+          read -r actual_sha256 _ < <(sha256sum ./*.whl)
+          test "${actual_sha256}" = "${EXPECTED_WHEEL_SHA256}"
+          grep -Fx "version=${BUILD_VERSION}" build-info.txt
+          cd "${GITHUB_WORKSPACE}"
+          python3 -S -B MoonEP/.github/xtest/run_moonep_cases.py \
+            --csv 'MoonEP/.github/xtest/MoonEP_test_suites/csv/perf/${{ env.TEST_CSV }}' \
+            --suite-root MoonEP/.github/xtest/MoonEP_test_suites/v2 \
+            --expected-cases "${EXPECTED_CASES}" \
+            --expected-csv-sha256 "${EXPECTED_CSV_SHA256}" \
+            --moonep-revision "${GITHUB_SHA}" \
+            --test-suites-revision "${TEST_SUITES_REVISION}" \
+            --build-version "${BUILD_VERSION}" \
+            --wheel-sha256 "${EXPECTED_WHEEL_SHA256}" \
+            --validate-only
+
+      - name: Run checkin hardware case
+        id: hardware
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: ${{ env.IMAGE }}
+          nnodes: 0
+          nproc_per_node: ${{ env.CARDS_PER_NODE }}
+          node_selector: ${{ env.NODE_SELECTOR }}
+          namespace: ppu-sched
+          timeout_minutes: 720
+          cleanup_policy: always
+          container_options: |
+            privileged: true
+            host_network: true
+            dns_policy: ClusterFirstWithHostNet
+          host_volumes: /dev/infiniband:/dev/infiniband
+          setup_command: |
+            set -euo pipefail
+            cd "$SOURCE_DIR"
+            git config --global --add safe.directory '*'
+            source /usr/local/PPU_SDK/envsetup.sh
+            export PCCL_HOME="${PCCL_HOME:-/usr/local/pccl}"
+            if [ -f "${PPU_HOME}/pccl/envsetup.sh" ]; then
+              source "${PPU_HOME}/pccl/envsetup.sh"
+            fi
+            if [ -f "${PPU_HOME}/sailSHMEM/envsetup.sh" ]; then
+              source "${PPU_HOME}/sailSHMEM/envsetup.sh"
+            fi
+            test -f "${PCCL_HOME}/lib/libpccl.so"
+            export PIP_INDEX_URL=https://art-pub.eng.t-head.cn/artifactory/api/pypi/ptgai-pypi/simple
+            python -m pip install pytest
+            cd output/test-artifact
+            sha256sum -c SHA256SUMS
+            python -m pip install --no-deps --no-index --force-reinstall ./moonep-*.whl
+            cd "$SOURCE_DIR"
+            mkdir -p /home/image
+            if [ -e /home/image/MoonEP ] || [ -L /home/image/MoonEP ]; then
+              test "$(readlink -f /home/image/MoonEP)" = "$(readlink -f "$SOURCE_DIR/MoonEP")"
+            else
+              ln -s "$SOURCE_DIR/MoonEP" /home/image/MoonEP
+            fi
+            test "$(git -C /home/image/MoonEP rev-parse HEAD)" = '${{ github.sha }}'
+            export HWLOC_COMPONENTS=-gl
+            export OMPI_MCA_orte_base_help_aggregate=0
+            export OMPI_MCA_orte_keep_fqdn_hostnames=1
+            MPI_INTERFACE=$(awk '$2 == "00000000" {print $1; exit}' /proc/net/route)
+            test -n "$MPI_INTERFACE"
+            export OMPI_MCA_oob_tcp_if_include="$MPI_INTERFACE"
+            export OMPI_MCA_btl_tcp_if_include="$MPI_INTERFACE"
+            export NCCL_SOCKET_IFNAME="$MPI_INTERFACE"
+            export PPU_TEST_UPLOAD=false
+            ulimit -l unlimited
+            ulimit -s 65536
+            if ! command -v ibv_devinfo >/dev/null || ! command -v rdma >/dev/null || ! command -v ip >/dev/null; then
+              export DEBIAN_FRONTEND=noninteractive
+              timeout -k 30s 300s apt-get update
+              timeout -k 30s 600s apt-get install -y --no-install-recommends rdma-core ibverbs-utils iproute2
+            fi
+            ppu-smi icn -s || true
+            ip -4 -o addr show dev "$MPI_INTERFACE"
+            ibv_devinfo
+            rdma link show
+            python - <<'PY'
+            import torch
+            count = torch.cuda.device_count()
+            expected = int('${{ env.CARDS_PER_NODE }}')
+            assert count >= expected, f'expected at least {expected} PPU devices, found {count}'
+            print(f'Visible PPU devices: {count}')
+            PY
+            python -m pip show moonep torch pytest
+
+          command: |
+            set -euo pipefail
+            cd "$SOURCE_DIR"
+            source /usr/local/PPU_SDK/envsetup.sh
+            export PCCL_HOME="${PCCL_HOME:-/usr/local/pccl}"
+            if [ -f "${PPU_HOME}/pccl/envsetup.sh" ]; then
+              source "${PPU_HOME}/pccl/envsetup.sh"
+            fi
+            if [ -f "${PPU_HOME}/sailSHMEM/envsetup.sh" ]; then
+              source "${PPU_HOME}/sailSHMEM/envsetup.sh"
+            fi
+            export HWLOC_COMPONENTS=-gl
+            export OMPI_MCA_orte_base_help_aggregate=0
+            export OMPI_MCA_orte_keep_fqdn_hostnames=1
+            MPI_INTERFACE=$(awk '$2 == "00000000" {print $1; exit}' /proc/net/route)
+            test -n "$MPI_INTERFACE"
+            export OMPI_MCA_oob_tcp_if_include="$MPI_INTERFACE"
+            export OMPI_MCA_btl_tcp_if_include="$MPI_INTERFACE"
+            export NCCL_SOCKET_IFNAME="$MPI_INTERFACE"
+            export PPU_TEST_UPLOAD=false
+            RESULT_ROOT=/mnt/wl_nas/devops/moonep-checkin-${{ github.run_id }}-${{ github.run_attempt }}/m890p-single-node/results
+            mkdir -p "$RESULT_ROOT"
+            python3 -S -B MoonEP/.github/xtest/run_moonep_cases.py \
+              --csv 'MoonEP/.github/xtest/MoonEP_test_suites/csv/perf/${{ env.TEST_CSV }}' \
+              --suite-root MoonEP/.github/xtest/MoonEP_test_suites/v2 \
+              --output "$RESULT_ROOT" \
+              --expected-cases '${{ env.EXPECTED_CASES }}' \
+              --expected-csv-sha256 '${{ env.EXPECTED_CSV_SHA256 }}' \
+              --case-timeout 3600 \
+              --moonep-revision '${{ github.sha }}' \
+              --test-suites-revision '${{ env.TEST_SUITES_REVISION }}' \
+              --build-version '${{ env.BUILD_VERSION }}' \
+              --wheel-sha256 '${{ env.EXPECTED_WHEEL_SHA256 }}'
+
+      - name: Collect checkin results from NAS
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d "${RESULT_NAS_ROOT}/results" ]; then
+            mkdir -p output
+            cp -a "${RESULT_NAS_ROOT}/results" output/xtest-results
+          else
+            echo "::warning::no hardware result directory was produced at ${RESULT_NAS_ROOT}/results"
+          fi
+
+      - name: Upload checkin results
+        id: result-artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moonep-checkin-m890p-results
+          path: output/xtest-results
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
+          overwrite: true
+
+      - name: Clean run-owned NAS results
+        if: always() && steps.result-artifact.outcome == 'success'
+        run: |
+          set -euo pipefail
+          rm -rf "${RESULT_NAS_ROOT}" 2>/dev/null || sudo -n rm -rf "${RESULT_NAS_ROOT}"
+
+  results:
+    name: Reconcile checkin hardware result
+    needs: [prepare, build, xtest]
+    if: always() && needs.prepare.result == 'success' && needs.build.result == 'success'
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 20
+    env:
+      TEST_SUITES_REVISION: ${{ needs.prepare.outputs.test_suites_revision }}
+      TEST_CSV: perf_890P_SHM_single_node_plan.csv
+      EXPECTED_CASES: '1'
+      EXPECTED_CSV_SHA256: f117988725a0a1efa8d2ca3692a2db81ad5194ad9a666d3ab8ab56c21d0f9ef5
+      EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
+      BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          path: MoonEP
+          persist-credentials: false
+
+      - name: Download checkin results
+        uses: actions/download-artifact@v4
+        with:
+          name: moonep-checkin-m890p-results
+          path: output/xtest-results
+
+      - name: Require the selected hardware case to pass
+        run: |
+          set -euo pipefail
+          python3 -S -B MoonEP/.github/xtest/run_moonep_cases.py \
+            --csv 'MoonEP/.github/xtest/MoonEP_test_suites/csv/perf/${{ env.TEST_CSV }}' \
+            --suite-root MoonEP/.github/xtest/MoonEP_test_suites/v2 \
+            --output output/xtest-results \
+            --expected-cases "${EXPECTED_CASES}" \
+            --expected-csv-sha256 "${EXPECTED_CSV_SHA256}" \
+            --moonep-revision "${GITHUB_SHA}" \
+            --test-suites-revision "${TEST_SUITES_REVISION}" \
+            --build-version "${BUILD_VERSION}" \
+            --wheel-sha256 "${EXPECTED_WHEEL_SHA256}" \
+            --reconcile-only
+
+  checkin:
+    name: checkin
+    needs: [prepare, build, test, xtest, results]
+    if: always()
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 10
+    steps:
+      - name: Write checkin summary
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          XTEST_RESULT: ${{ needs.xtest.result }}
+          RESULTS_RESULT: ${{ needs.results.result }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os
+
+          env = os.environ
+          print("### MoonEP checkin\n")
+          print("| item | value |")
+          print("| --- | --- |")
+          print(f"| version | `{env.get('BUILD_VERSION', '')}` |")
+          print(f"| build | {env.get('BUILD_RESULT', '')} |")
+          print(f"| wheel smoke test | {env.get('TEST_RESULT', '')} |")
+          print(f"| 890P SHM hardware case | {env.get('XTEST_RESULT', '')} |")
+          print(f"| result reconciliation | {env.get('RESULTS_RESULT', '')} |")
+          PY
+
+      - name: Require all checkin gates
+        env:
+          REQUIRED_RESULTS: ${{ needs.prepare.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.xtest.result }} ${{ needs.results.result }}
+        run: |
+          set -euo pipefail
+          for result in ${REQUIRED_RESULTS}; do
+            if [ "${result}" != success ]; then
+              echo "::error::required job result is ${result}"
+              exit 1
+            fi
+          done
