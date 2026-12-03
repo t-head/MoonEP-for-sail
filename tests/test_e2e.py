@@ -8,6 +8,8 @@ Run with:
     torchrun --nproc_per_node=8 -m pytest tests/test_e2e.py
 """
 
+import math
+
 import torch
 import torch.distributed as dist
 
@@ -15,16 +17,17 @@ from moonep.buffer import create_nvl_dist_tensor, pad_dim0_for_alignment
 from moonep import Buffer, MoonEPCommPlan
 from tests.kernel_test_utils import (
     clone_dedup_plan_fields,
-    local_device_index,
+    local_device,
     dedup_plan_fields_equal,
     dedup_plan_semantic_errors,
 )
 
 
 def setup():
-    dist.init_process_group(backend="nccl")
+    if not dist.is_initialized():
+        dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
-    torch.cuda.set_device(local_device_index())
+    torch.cuda.set_device(local_device())
     return rank, dist.get_world_size()
 
 
@@ -47,14 +50,23 @@ def weight_base(experts, H, Hp, offset, dev):
     )
 
 
+def make_dist_pool_shape(rank, R, epn, shape, dtype):
+    padded_epn = pad_dim0_for_alignment([epn, *shape], dtype)
+    backing = create_nvl_dist_tensor([padded_epn, *shape], dtype, rank, R)
+    expert_numel = math.prod(shape)
+    inner_strides = []
+    running = 1
+    for dim in reversed(shape):
+        inner_strides.insert(0, running)
+        running *= dim
+    return backing.as_strided(
+        (R, epn, *shape),
+        (padded_epn * expert_numel, expert_numel, *inner_strides),
+    )
+
+
 def make_dist_pool(rank, R, epn, H, Hp, dtype):
-    padded_epn = pad_dim0_for_alignment([epn, H, Hp], dtype)
-    assert padded_epn == epn, (
-        f"public pool chunk [epn={epn}, H={H}, H'={Hp}] must be VMM aligned"
-    )
-    return create_nvl_dist_tensor([epn, H, Hp], dtype, rank, R).view(
-        R, epn, H, Hp
-    )
+    return make_dist_pool_shape(rank, R, epn, (H, Hp), dtype)
 
 
 def make_prefetch_args(rank, R, epn, H, Hp):
@@ -84,6 +96,58 @@ def assert_prefetched(rank, H, Hp, prefetch_args, experts_to_copy):
             assert torch.equal(pool[rank, b], expected), (
                 f"{name} prefetch buffer {b} does not match expert {expert}"
             )
+
+
+def make_quantized_prefetch_args(
+    rank, R, epn, H, Hp, *, weight_dtype=torch.float8_e4m3fn,
+    scale_shapes=None,
+):
+    dev = "cuda"
+    local_ids = torch.arange(rank * epn, (rank + 1) * epn, device=dev)
+    if scale_shapes is None:
+        scale_shapes = {
+            "gate": (H // 128, Hp // 128),
+            "up": (H,),
+            "down": (H // 128, Hp // 128),
+        }
+    args = {}
+    for tensor_id, name in enumerate(("gate", "up", "down")):
+        local_weight = torch.empty(epn, H, Hp, dtype=weight_dtype, device=dev)
+        raw = local_weight.view(torch.uint8).reshape(epn, -1)
+        value = ((local_ids * 17 + tensor_id * 53 + 1) % 256).to(torch.uint8)
+        raw.copy_(value.view(epn, 1).expand_as(raw))
+        args[f"local_{name}_weight"] = local_weight
+        args[f"{name}_prefetch_buffer"] = make_dist_pool_shape(
+            rank, R, epn, (H, Hp), weight_dtype
+        )
+
+        scale_shape = scale_shapes[name]
+        view_shape = (epn,) + (1,) * len(scale_shape)
+        local_scale = (
+            local_ids.to(torch.float32).view(view_shape) + 100.0 + tensor_id
+        ).expand(epn, *scale_shape).contiguous()
+        args[f"local_{name}_scale"] = local_scale
+        args[f"{name}_scale_prefetch_buffer"] = make_dist_pool_shape(
+            rank, R, epn, scale_shape, torch.float32
+        )
+    return args
+
+
+def assert_quantized_prefetched(rank, prefetch_args, experts_to_copy):
+    for b in range(experts_to_copy.shape[1]):
+        expert = int(experts_to_copy[rank, b].item())
+        if expert < 0:
+            continue
+        for tensor_id, name in enumerate(("gate", "up", "down")):
+            weight = prefetch_args[f"{name}_prefetch_buffer"][rank, b]
+            expected_byte = (expert * 17 + tensor_id * 53 + 1) % 256
+            assert bool((weight.view(torch.uint8) == expected_byte).all()), (
+                f"{name} quantized prefetch buffer {b} does not match expert {expert}"
+            )
+            scale = prefetch_args[f"{name}_scale_prefetch_buffer"][rank, b]
+            assert torch.equal(
+                scale, torch.full_like(scale, expert + 100.0 + tensor_id)
+            ), f"{name} scale prefetch buffer {b} does not match expert {expert}"
 
 
 def fill_prefetch_slots(rank, prefetch_args, value):
@@ -132,7 +196,7 @@ def make_grad_reduce_args(rank, R, epn, H, Hp, offsets):
         pool[rank].copy_(reduce_base(R, epn, H, Hp, offsets[i + 3], dev)[rank])
         args[f"{name}_reduce_buffer"] = pool
     torch.cuda.synchronize()
-    dist.barrier(device_ids=[local_device_index()])
+    dist.barrier(device_ids=[local_device()])
     return args
 
 
@@ -220,6 +284,55 @@ def test_e2e():
     buffer.prefetch_weight(plan=plan_snapshot, **sync_prefetch_args)
     torch.cuda.synchronize()
     assert_prefetched(rank, H, Hp, sync_prefetch_args, plan_snapshot.experts_to_copy)
+
+    # Public FP8 path with one scale tensor per weight. Gate/down use block
+    # scales while up uses channel scales in the same fused launch.
+    quant_prefetch_args = make_quantized_prefetch_args(rank, R, epn, H, Hp)
+    buffer.prefetch_weight(plan=plan_snapshot, **quant_prefetch_args)
+    torch.cuda.synchronize()
+    assert_quantized_prefetched(
+        rank, quant_prefetch_args, plan_snapshot.experts_to_copy
+    )
+
+    # Public INT8 path with channel-wise fp32 scales for all three weights.
+    int8_channel_args = make_quantized_prefetch_args(
+        rank,
+        R,
+        epn,
+        H,
+        Hp,
+        weight_dtype=torch.int8,
+        scale_shapes={"gate": (H,), "up": (H,), "down": (H,)},
+    )
+    buffer.prefetch_weight(plan=plan_snapshot, **int8_channel_args)
+    torch.cuda.synchronize()
+    assert_quantized_prefetched(
+        rank, int8_channel_args, plan_snapshot.experts_to_copy
+    )
+
+    bf16_scaled_args = dict(sync_prefetch_args)
+    per_tensor_args = dict(quant_prefetch_args)
+    for name in ("gate", "up", "down"):
+        bf16_scaled_args[f"local_{name}_scale"] = torch.ones(
+            epn, 4, dtype=torch.float32, device="cuda"
+        )
+        bf16_scaled_args[f"{name}_scale_prefetch_buffer"] = make_dist_pool_shape(
+            rank, R, epn, (4,), torch.float32
+        )
+        per_tensor_args[f"local_{name}_scale"] = torch.ones(
+            epn, 1, dtype=torch.float32, device="cuda"
+        )
+        per_tensor_args[f"{name}_scale_prefetch_buffer"] = make_dist_pool_shape(
+            rank, R, epn, (1,), torch.float32
+        )
+    assert_raises_assertion(
+        "bf16 weights must not provide scales",
+        lambda: buffer.prefetch_weight(plan=plan_snapshot, **bf16_scaled_args),
+    )
+    assert_raises_assertion(
+        "per-tensor scales are not supported",
+        lambda: buffer.prefetch_weight(plan=plan_snapshot, **per_tensor_args),
+    )
 
     # --- Async variant (fresh inputs to avoid NVL aliasing with sync run) ---
     hidden2, weights2, topk2, tpe2 = make_inputs(rank, S, H, K, E)
@@ -342,12 +455,67 @@ def test_e2e():
     assert torch.equal(out_sync_snap, out_zc), "zero_copy combine hidden mismatch"
     assert torch.equal(gathered_weights_zc, weights), \
         "zero_copy combine route_weights_sk gather mismatch"
+
+    h_hidden_zc, w_hidden_copy, _, plan_hidden_zc = buffer.dispatch(
+        hidden, weights, topk, tpe, zero_copy=True,
+    )
+    assert h_hidden_zc.data_ptr() == buffer.hidden_nvsh_buffer_view.data_ptr()
+    assert w_hidden_copy.data_ptr() != buffer.router_weight_buffer_view.data_ptr()
+    assert torch.equal(h_hidden_zc, h_for_combine)
+    assert torch.equal(w_hidden_copy, w_for_combine)
+    out_hidden_zc, gathered_hidden_copy, _ = buffer.combine(
+        plan=plan_hidden_zc,
+        hidden_nvsh=h_hidden_zc,
+        route_weights_nvs=w_hidden_copy,
+        zero_copy=True,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_sync_snap, out_hidden_zc)
+    assert torch.equal(gathered_hidden_copy, weights)
+
+    (
+        h_hidden_copy,
+        w_router_zc,
+        _,
+        plan_router_zc,
+        dispatch_router_event,
+    ) = buffer.dispatch(
+        hidden, weights, topk, tpe,
+        async_finish=True,
+        router_weights_zero_copy=True,
+    )
+    dispatch_router_event.wait(torch.cuda.current_stream())
+    assert h_hidden_copy.data_ptr() != buffer.hidden_nvsh_buffer_view.data_ptr()
+    assert w_router_zc.data_ptr() == buffer.router_weight_buffer_view.data_ptr()
+    assert torch.equal(h_hidden_copy, h_for_combine)
+    assert torch.equal(w_router_zc, w_for_combine)
+    out_router_zc, gathered_router_zc, combine_router_event = buffer.combine(
+        plan=plan_router_zc,
+        hidden_nvsh=h_hidden_copy,
+        route_weights_nvs=w_router_zc,
+        async_finish=True,
+        router_weights_zero_copy=True,
+    )
+    combine_router_event.wait(torch.cuda.current_stream())
+    torch.cuda.synchronize()
+    assert torch.equal(out_sync_snap, out_router_zc)
+    assert torch.equal(gathered_router_zc, weights)
+
     assert_raises_assertion(
         "alias",
         lambda: buffer.combine(
             plan=plan_zc,
             hidden_nvsh=h_for_combine,
             zero_copy=True,
+        ),
+    )
+    assert_raises_assertion(
+        "alias",
+        lambda: buffer.combine(
+            plan=plan_zc,
+            hidden_nvsh=h_for_combine,
+            route_weights_nvs=w_for_combine,
+            router_weights_zero_copy=True,
         ),
     )
 

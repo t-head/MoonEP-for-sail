@@ -50,6 +50,7 @@ Usage:
     buffer.destroy()
 """
 
+from collections.abc import Sequence
 import logging
 import os
 import warnings
@@ -58,11 +59,10 @@ import torch
 import torch.distributed as dist
 
 from .buffer import (
+    use_fabric,
     create_nvl_dist_tensor,
-    create_nvl_dist_multicast_tensor,
     pad_dim0_for_alignment,
     get_vmm_granularity,
-    get_multicast_granularity,
 )
 from .constants import DEDUP_BUILDER_WARPS
 from .planning import MoonEPCommPlan, allocate_planning_outputs, launch_planning
@@ -71,7 +71,12 @@ from .dispatch import launch_dispatch
 from .dispatch_epilogue import launch_dispatch_epilogue
 from .combine import launch_combine
 from .combine_prologue import launch_combine_prologue
-from .prefetch import _ELEM_TYPES, launch_prefetch
+from .prefetch import (
+    _ELEM_TYPES,
+    _launch_prefetch_tensors,
+    _normalize_prefetch_tensor_pairs,
+    launch_prefetch,
+)
 from .grad_reduce import launch_grad_reduce
 
 logger = logging.getLogger(__name__)
@@ -83,15 +88,14 @@ def _align_up(x: int, alignment: int) -> int:
 
 
 def _validate_rank_strided_pool(pool: torch.Tensor) -> int:
-    """Validate a CUDA pool with contiguous rank payloads and optional gaps."""
     assert pool.is_cuda and pool.ndim >= 2 and pool.shape[0] > 0
     assert pool[0].is_contiguous(), "pools must be contiguous within each rank"
     rank_numel = pool[0].numel()
     rank_stride = int(pool.stride(0))
-    assert rank_numel > 0 and rank_stride >= rank_numel, "rank payloads must not overlap"
+    assert rank_numel > 0 and rank_stride >= rank_numel
     stride_bytes = rank_stride * pool.element_size()
     assert stride_bytes % 16 == 0 and 0 < stride_bytes < (1 << 40)
-    assert pool.data_ptr() % 16 == 0, "pools must be 16-byte aligned"
+    assert pool.data_ptr() % 16 == 0
     end = pool.storage_offset() + (pool.shape[0] - 1) * rank_stride + rank_numel
     assert end * pool.element_size() <= pool.untyped_storage().nbytes()
     return rank_stride
@@ -209,44 +213,28 @@ def _create_context(
 ) -> dict:
     """Pre-allocate all NVLink shared buffers and local temp buffers.
 
-    The extra logical NvS slots from token_padding are bounded by
-    (token_padding - 1) * 2 * E / num_ep_ranks. The logical capacity is then
-    rounded up to token_padding, while the physical allocation is separately
-    aligned to VMM granularity.
+    The extra logical NvS slots from token_padding are allocated as
+    (token_padding - 1) * 2 * E / num_ep_ranks; the physical allocation is
+    still aligned to VMM granularity.
     NVLink shared buffer layout:
       - hidden_buf: [NvS_padded, H] bf16 — separate allocation, padded for VMM alignment
       - meta_buf:   [meta_chunk_padded] int32 — merged allocation containing:
           [0, NvS):                weights (fp32, alias as int32)
-          [NvS, NvS + R*E):       tpe gather (only rank 0 is the read/write target; symmetric reserve)
+          [NvS, NvS + R*E):       replicated all-rank tpe gather
           [NvS + R*E, ...):       planning internal scratch/staging
-          [..., +N4):             topk0 offload scratch
+          [..., +N4):             reserved topk scratch
           [..., +N4):             ORDER, c1 order consumed by c2/passB
-          [..., +N4):             ORDER0, rank1 rank0-c1 scratch
+          [..., +N4):             reserved order scratch
           [..., +3):              cross-rank phase barrier
           [..., +NvS):            src_info scratch published by planning and
                                   consumed by the fresh dispatch dedup builder;
                                   non-negative entries encode src_rank * NvS + offv,
                                   -1 marks empty slots
     """
-    if num_sms is not None:
-        if not isinstance(num_sms, int) or isinstance(num_sms, bool):
-            raise TypeError(
-                f"num_sms must be a positive int, got "
-                f"{type(num_sms).__name__}"
-            )
-        if num_sms <= 0:
-            raise ValueError(f"num_sms must be a positive int, got {num_sms}")
-
-    device = torch.cuda.current_device()
-    max_sms = torch.cuda.get_device_properties(device).multi_processor_count
     if num_sms is None:
-        num_sms = min(32, max_sms)
-    if num_sms > max_sms:
-        raise ValueError(
-            f"num_sms ({num_sms}) must not exceed the device SM count "
-            f"({max_sms})"
-        )
-
+        num_sms = 32
+    assert isinstance(num_sms, int) and num_sms > 0, \
+        f"num_sms must be a positive int, got {num_sms}"
     rank = dist.get_rank(group=group)
     R = num_ep_ranks
     assert R == dist.get_world_size(group=group), (
@@ -254,7 +242,9 @@ def _create_context(
         f"({dist.get_world_size(group=group)})"
     )
     N = S * K
+    device = torch.cuda.current_device()
     dev = f"cuda:{device}"
+    max_sms = torch.cuda.get_device_properties(device).multi_processor_count
     num_sms_dedup = _num_sms_dedup_from_env(max_sms)
 
     epn = E // R
@@ -269,12 +259,9 @@ def _create_context(
     # experts, so each rank has at most E/R remote expert segments, plus at
     # most E/R local expert segments. Each non-empty segment is padded up
     # from at least 1 real token slot to a multiple of token_padding, so the
-    # extra logical NvS slot bound is (token_padding - 1) * 2 * E/R.
-    # This tight bound is not necessarily a multiple of token_padding.
-    # Dispatch returns the full logical [NvS, H] view. Aligning NvS to
-    # token_padding lets callers launch tiled operators with fixed shapes
-    # without reading GPU-side cu_seqlens or dynamically padding the output.
-    # The physical allocation is aligned separately to VMM granularity below.
+    # extra logical NvS slot bound is (token_padding - 1) * 2 * E/R. The
+    # physical allocation below is still aligned to VMM granularity via
+    # pad_dim0_for_alignment() / pad_to_granularity().
     token_padding_extra = (token_padding - 1) * 2 * epn
     NvS = _align_up(NvS_capacity + token_padding_extra, token_padding)
 
@@ -300,16 +287,7 @@ def _create_context(
     TPE_OFF = _align_up(NvS, 4)
     PLAN_OFF = _align_up(TPE_OFF + R * E, 4)
     broadcast_elems = 3 * E * R
-    assert broadcast_elems % 4 == 0, (
-        f"broadcast_elems ({broadcast_elems}) must be divisible by 4"
-    )
-    planning_out_elems = (
-        broadcast_elems
-        + R * (2 * epn)
-        + 2 * R * (2 * epn)
-        + epn * R
-        + 2 * R
-    )
+    planning_out_elems = broadcast_elems + 7 * E + 2 * R
 
     # C1 scratch segments are padded so bulk copies can stay vectorized.
     N4 = _align_up(N, 4)
@@ -323,11 +301,12 @@ def _create_context(
     SRC_INFO_OFF = BARRIER_OFF + BARRIER_SLOTS
     meta_chunk_logical = SRC_INFO_OFF + NvS
 
-    # Chunk size must satisfy both VMM mapping and multicast binding.
-    gran = get_vmm_granularity()
-    mc_gran = get_multicast_granularity(R)
-    chunk_align_bytes = max(gran, mc_gran)
-    meta_chunk_bytes = meta_chunk_logical * 4
+    # Chunk size must satisfy the VMM mapping granularity of the active
+    # shareable-handle type.
+    chunk_align_bytes = get_vmm_granularity(use_fabric())
+    # The ltOki prefetch kernel keeps one uint64 ICN fence slot per QP (16 x 8B)
+    # in the last 128 bytes of every chunk.
+    meta_chunk_bytes = meta_chunk_logical * 4 + 128
     meta_chunk_padded = _align_up(meta_chunk_bytes, chunk_align_bytes) // 4
 
     # Some CuTe DSL address expressions multiply a runtime Int32 rank/drank by
@@ -350,7 +329,7 @@ def _create_context(
     # Allocate NVLink shared buffers
     # ================================================================
     hidden_buf = create_nvl_dist_tensor([NvS_padded, H], torch.bfloat16, rank, R, group=group)
-    meta_buf, meta_mc = create_nvl_dist_multicast_tensor(
+    meta_buf = create_nvl_dist_tensor(
         [meta_chunk_padded], torch.int32, rank, R, group=group,
     )
 
@@ -368,8 +347,7 @@ def _create_context(
     group_tokens = torch.empty(R, dtype=torch.int32, device=dev)
     z = torch.empty(R * R, dtype=torch.int32, device=dev)
     local_hist = torch.empty(E * num_vblocks, dtype=torch.int32, device=dev)
-    # Global arrive counter (1 int32) for the software grid barrier: the
-    # equivalent of cudaLaunchCooperative's grid workspace. Self-resetting
+    # Global arrive counter (1 int32) for the software grid barrier. Self-resetting
     # (sentinel-bit flip), allocated once and shared by planning/dispatch/
     # combine/inter_rank, with no per-launch zeroing needed.
     grid_sync_bar = torch.zeros(1, dtype=torch.int32, device=dev)
@@ -397,7 +375,6 @@ def _create_context(
         # NVLink shared
         'hidden_buf': hidden_buf,
         'meta_buf': meta_buf,
-        'meta_mc': meta_mc,
         # Meta layout
         'meta_chunk_padded': meta_chunk_padded,
         'WEIGHTS_OFF': WEIGHTS_OFF,
@@ -458,17 +435,15 @@ class Buffer:
             E: total routed experts in the EP group; must be divisible by
                 ``num_ep_ranks``.
             num_ep_ranks: EP group size (R); must equal the group world size.
-            num_sms: SM count for the comm kernels; must not exceed the
-                current CUDA device's SM count. None defaults to the smaller
-                of 32 and the device SM count.
+            num_sms: SM count for the comm kernels; None defaults to 32.
             token_padding: each non-empty VM group is padded up to a multiple
                 of this token count.
             group: torch.distributed process group; None uses the default
                 group. Must be called after ``init_process_group``.
             comm_stream_priority: priority of the async comm stream; the
                 default -1 gives it higher priority than the main stream.
-            enable_pdl: launch kernels with programmatic dependent launch;
-                False falls back to plain same-stream serial launches.
+            enable_pdl: retained for compatibility; launches use ordinary
+                same-stream ordering regardless of this value.
             explicitly_destroy: if True, warn (instead of auto-destroying)
                 when the Buffer is garbage-collected without ``destroy()``.
         """
@@ -501,22 +476,12 @@ class Buffer:
 
     @property
     def hidden_nvsh_buffer_view(self) -> torch.Tensor:
-        """The local rank's [NvS, H] bf16 communication buffer.
-
-        Exposed for zero-copy integration: callers may write expert outputs
-        into this view and hand it back to ``combine(zero_copy=True)``. The
-        view aliases persistent comm state that every dispatch/combine on
-        this Buffer overwrites — never let it (or any tensor sharing its
-        storage) cross into autograd-saved state.
-        """
+        """Return the local [NvS, H] bf16 communication-buffer view."""
         return self._require_ctx()['hidden_buf_local']
 
     @property
     def router_weight_buffer_view(self) -> torch.Tensor:
-        """fp32 view of the local rank's [NvS] route-weights comm buffer.
-
-        Same aliasing/lifetime rules as ``hidden_nvsh_buffer_view``.
-        """
+        """Return the local [NvS] fp32 route-weight buffer view."""
         return self._require_ctx()['weights_buf_local'].view(torch.float32)
 
     def _require_ctx(self) -> dict:
@@ -543,12 +508,11 @@ class Buffer:
         if dist.is_initialized():
             dist.barrier(group=group)
 
-        # Drop views before owners. Tensor deleters release VMM mappings and
-        # multicast handles once the Python references disappear.
+        # Drop views before owners. Tensor deleters release the VMM mappings
+        # once the Python references disappear.
         for key in (
             'hidden_buf_local',
             'weights_buf_local',
-            'meta_mc',
             'meta_buf',
             'hidden_buf',
             'alloc',
@@ -639,8 +603,6 @@ class Buffer:
         # In-place duplicate expansion on the NVL shard: after this the shard
         # holds the full user-visible [NvS, H] layout.
         launch_dispatch_epilogue(ctx, plan, pdl_launch=self.enable_pdl)
-        # master-style boundary copies (same stream, plain SM copies), gated
-        # independently per output tensor.
         if not zero_copy:
             hidden_nvsh.copy_(ctx['hidden_buf_local'])
         if route_weights_nvs is not None and not route_weights_zero_copy:
@@ -665,8 +627,6 @@ class Buffer:
         # cross_rank_barrier publishes the staged + accumulated NVL writes.
         if inter_rank_sync:
             launch_inter_rank_sync(ctx)
-        # master-style boundary copies into the shard (same stream), gated
-        # independently per input tensor.
         if not zero_copy:
             ctx['hidden_buf_local'].copy_(hidden_nvsh)
         if route_weights_nvs is not None and not router_weights_zero_copy:
@@ -689,6 +649,7 @@ class Buffer:
         experts_to_copy: torch.Tensor,
         grad_reduce_args,
     ) -> None:
+        launch_inter_rank_sync(ctx)
         _launch_grad_reduces(ctx, experts_to_copy, *grad_reduce_args)
 
     def _run_prefetch_weight_on_current_stream(
@@ -702,6 +663,25 @@ class Buffer:
             *weight_prefetch_args,
             experts_to_copy,
             scales=scale_prefetch_args,
+            rank=int(ctx['rank']),
+            num_sms=int(ctx['num_sms']),
+            meta_buf=ctx['meta_buf'],
+            meta_stride=int(ctx['meta_chunk_padded']),
+            barrier_off=int(ctx['BARRIER_OFF']),
+            grid_sync_bar=ctx['grid_sync_bar'],
+        )
+
+    def _run_prefetch_tensors_on_current_stream(
+        self,
+        ctx: dict,
+        experts_to_copy: torch.Tensor,
+        local_tensors: tuple[torch.Tensor, ...],
+        prefetch_buffers: tuple[torch.Tensor, ...],
+    ) -> None:
+        _launch_prefetch_tensors(
+            local_tensors,
+            prefetch_buffers,
+            experts_to_copy,
             rank=int(ctx['rank']),
             num_sms=int(ctx['num_sms']),
             meta_buf=ctx['meta_buf'],
@@ -741,23 +721,19 @@ class Buffer:
                 order.
             async_finish: run on the comm stream and append a CUDA event to
                 the return value.
-            inter_rank_sync: run a CuTe DSL rank sync before planning
+            inter_rank_sync: run an inter-rank sync before planning
                 (default True).
-            zero_copy: return a view of the communication buffer
-                (``hidden_buf_local``) instead of a fresh tensor. The view
-                aliases state that the next dispatch/combine on this Buffer
-                overwrites, so callers must not keep it across communication
-                calls (in particular autograd must not save it for backward
-                — that is exactly the case that requires ``zero_copy=False``).
+            zero_copy: return ``hidden_nvsh`` as the communication-buffer view
+                instead of a fresh tensor. The view aliases state that the next
+                dispatch/combine on this Buffer overwrites, so callers must not
+                keep it across communication calls or in autograd-saved state.
                 Row content is only defined within the ``cu_seqlens``-covered
                 padded segments.
-            router_weights_zero_copy: like ``zero_copy`` but for
-                ``route_weights_nvs`` (the fp32 view of ``weights_buf_local``).
-                Defaults to False even when ``zero_copy=True``: the weights
-                view is the dangerous special case (tiny tensor, commonly
-                saved into autograd state by training frameworks), so callers
-                that only consume it before the next dispatch — e.g.
-                inference — opt in explicitly.
+            router_weights_zero_copy: independently return
+                ``route_weights_nvs`` as the fp32 communication-buffer view.
+                Defaults to False because route weights are commonly saved for
+                backward; callers that consume them before the next
+                communication operation may opt in explicitly.
 
         Returns:
             ``(hidden_nvsh, route_weights_nvs, cu_seqlens, plan)``, plus a
@@ -768,7 +744,7 @@ class Buffer:
             - route_weights_nvs: [NvS] fp32, or None when ``route_weights_sk``
               is None.
             - cu_seqlens: [2*epn] int32 padded token end offset per VM group
-              row, where epn=E/R; None on the plan-reuse path.
+              row; None on the plan-reuse path.
             - plan: MoonEPCommPlan; save it for prefetch/combine and both
               backward passes.
         """
@@ -850,6 +826,59 @@ class Buffer:
 
         return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, done
 
+    def prefetch_tensors(
+        self,
+        plan: MoonEPCommPlan,
+        *,
+        local_tensors: Sequence[torch.Tensor],
+        prefetch_buffers: Sequence[torch.Tensor],
+        async_finish: bool = False,
+    ):
+        """Collectively push 1–6 tensor pairs with one launch."""
+        ctx = self._require_ctx()
+        assert isinstance(plan, MoonEPCommPlan), (
+            "Buffer.prefetch_tensors: plan is required"
+        )
+        local_tensors, prefetch_buffers = _normalize_prefetch_tensor_pairs(
+            local_tensors, prefetch_buffers
+        )
+
+        R = int(ctx['R'])
+        epn = int(ctx['E']) // R
+        device = torch.device('cuda', int(ctx['device']))
+        assert plan.R == R and plan.E == int(ctx['E']), (
+            "prefetch_tensors: plan R/E mismatch"
+        )
+        assert plan.experts_to_copy.device == device, (
+            "prefetch_tensors: plan device mismatch"
+        )
+        assert plan.experts_to_copy.dtype == torch.int32
+        assert plan.experts_to_copy.is_contiguous()
+        assert tuple(plan.experts_to_copy.shape) == (R, epn)
+
+        if not async_finish:
+            self._run_prefetch_tensors_on_current_stream(
+                ctx, plan.experts_to_copy, local_tensors, prefetch_buffers
+            )
+            return None
+
+        main_stream = torch.cuda.current_stream(device)
+        comm = self._comm_stream
+        assert comm is not None, (
+            "MoonEP Buffer communication stream is not initialized"
+        )
+        self._record_streams(
+            (plan.experts_to_copy, *local_tensors, *prefetch_buffers), comm
+        )
+        input_ready = main_stream.record_event()
+        comm.wait_event(input_ready)
+        with torch.cuda.stream(comm):
+            self._run_prefetch_tensors_on_current_stream(
+                ctx, plan.experts_to_copy, local_tensors, prefetch_buffers
+            )
+            done = comm.record_event()
+        return done
+
     def prefetch_weight(
         self,
         plan: MoonEPCommPlan | None = None,
@@ -871,22 +900,33 @@ class Buffer:
         """Push local expert weights selected by ``plan`` into all ranks'
         prefetch slots (dispatch fwd, weight side).
 
+        All ranks must call this collectively, including ranks with no selected
+        experts, because the fused kernel completes with a cross-rank barrier.
+        Callers must also finish prior readers of the destination pools before
+        reusing them for a new prefetch.
+
         Args:
             plan: MoonEPCommPlan returned by ``dispatch``.
             async_finish: run on the comm stream and return a CUDA event.
             local_gate_weight / local_up_weight / local_down_weight:
                 [epn, H, H'] contiguous local expert weights, where epn=E/R.
-                bf16 for unquantized experts, uint8 for packed MXFP4.
+                Supported dtypes are bf16, int8, uint8 (including packed
+                MXFP4), float8_e4m3fn, and float8_e5m2.
             gate_prefetch_buffer / up_prefetch_buffer /
             down_prefetch_buffer:
                 [R, epn, H, H'] all-rank prefetch-buffer views, contiguous
                 within each rank with optional padding between ranks.
             local_gate_scale / local_up_scale / local_down_scale:
-                optional [epn, ...] contiguous local block-scale tensors.
+                optional [epn, ...] contiguous block-wise or channel-wise
+                scales, exactly one scale tensor per weight. Scales require a
+                quantized weight dtype and at least two values per expert;
+                per-tensor scales and bf16 weights with scales are rejected.
+                Each expert's scale extent must be a multiple of 16 bytes.
             gate_scale_prefetch_buffer / up_scale_prefetch_buffer /
             down_scale_prefetch_buffer:
                 optional [R, epn, ...] all-rank scale-buffer views with the
                 same rank-contiguous layout (each pool has its own stride).
+                Prefetch copies raw bytes and does not interpret scale layout.
 
         Returns:
             None in synchronous mode, or the comm-stream CUDA event when
@@ -910,9 +950,10 @@ class Buffer:
         )
         assert all(t is not None for t in (*local_weights, *prefetch_buffers)), \
             "prefetch_weight tensors must be provided together"
+        weight_dtype = local_weights[0].dtype
         for local, pool in zip(local_weights, prefetch_buffers, strict=True):
-            assert local.dtype in _ELEM_TYPES, \
-                f"prefetch_weight: unsupported weight dtype {local.dtype}"
+            assert local.dtype == weight_dtype and local.dtype in _ELEM_TYPES, \
+                f"prefetch_weight: unsupported or mixed weight dtype {local.dtype}"
             assert local.is_contiguous()
             assert local.ndim == 3 and int(local.shape[0]) == epn
             assert pool.dtype == local.dtype and _validate_rank_strided_pool(pool)
@@ -930,11 +971,22 @@ class Buffer:
         if any(t is not None for t in (*local_scales, *scale_prefetch_buffers)):
             assert all(t is not None for t in (*local_scales, *scale_prefetch_buffers)), \
                 "prefetch_weight scales must be provided together"
+            assert weight_dtype != torch.bfloat16, (
+                "prefetch_weight: bf16 weights must not provide scales"
+            )
             for local, pool in zip(
                 local_scales, scale_prefetch_buffers, strict=True,
             ):
                 assert local.is_contiguous()
-                assert local.ndim >= 2 and int(local.shape[0]) == epn
+                assert local.ndim >= 1 and int(local.shape[0]) == epn
+                assert local[0].numel() > 1, (
+                    "prefetch_weight: per-tensor scales are not supported"
+                )
+                per_expert_nbytes = int(local[0].numel()) * local.element_size()
+                assert per_expert_nbytes % 16 == 0, (
+                    "prefetch_weight: block/channel scale extent must be a "
+                    f"multiple of 16 bytes per expert, got {per_expert_nbytes}"
+                )
                 assert pool.dtype == local.dtype and _validate_rank_strided_pool(pool)
                 assert pool.ndim == local.ndim + 1
                 assert tuple(pool.shape[:2]) == (R, epn)
@@ -1008,17 +1060,16 @@ class Buffer:
                 dispatch-returned weights to also gather them back to
                 token-major.
             async_finish: run on the comm stream and return a CUDA event.
-            inter_rank_sync: run a CuTe DSL rank sync before staging
+            inter_rank_sync: run an inter-rank sync before staging
                 (default True).
-            zero_copy: ``hidden_nvsh`` must be exactly the view returned by a
-                ``zero_copy=True`` dispatch — the caller's FFN writes its
-                output in place on the shard and no boundary copy is performed
-                (asserted via ``data_ptr()``). With ``zero_copy=False`` the
-                input is an ordinary tensor that is first copied into the
-                shard.
-            router_weights_zero_copy: same contract for ``route_weights_nvs``
-                (the fp32 view of ``weights_buf_local``); default False, i.e.
-                an ordinary tensor that is copied into the shard first.
+            zero_copy: require ``hidden_nvsh`` to alias the communication
+                buffer returned by ``dispatch(zero_copy=True)`` and skip its
+                boundary copy. With ``zero_copy=False`` the hidden input is
+                copied into the shard.
+            router_weights_zero_copy: independently require
+                ``route_weights_nvs`` to alias the fp32 route-weight buffer and
+                skip its boundary copy. The default copies route weights into
+                the shard.
 
         Returns:
             ``(hidden_sh, route_weights_sk, event)``:
@@ -1130,35 +1181,13 @@ class Buffer:
         up_reduce_buffer: torch.Tensor | None = None,
         down_reduce_buffer: torch.Tensor | None = None,
     ):
-        """Reduce duplicated experts' weight grads back to their home ranks
-        (dispatch bwd, weight side).
+        """Reduce prefetch-slot grads back into this rank's local experts.
 
-        Each rank remote-reads the prefetch-slot grads of its own experts
-        from every rank's reduce buffer, accumulates them into its local
-        grad rows, then zeros its own consumed slots for the next
-        microbatch.
-
-        Args:
-            plan: MoonEPCommPlan returned by ``dispatch``.
-            async_finish: run on the comm stream and return a CUDA event.
-            local_gate_grad / local_up_grad / local_down_grad:
-                [epn, H, H'] fp32 contiguous local parameter grads.
-            gate_reduce_buffer / up_reduce_buffer / down_reduce_buffer:
-                [R, epn, H, H'] fp32 — all R ranks' reduce buffers mapped as
-                one view, contiguous within each rank with optional rank padding.
-
-        Returns:
-            None in synchronous mode, or the comm-stream CUDA event when
-            ``async_finish=True``.
-
-        Kept separate from ``combine``; running on the shared comm stream
-        keeps the Buffer's barrier/meta resources serialized. The caller
-        must ensure all ranks' reduce-buffer writes are visible to remote
-        TMA reads and prior reductions' clears have completed before buffer
-        reuse.
+        All ranks must call this collectively after their reduce-buffer writes
+        are visible to peers and after any previous reduction has completed its
+        slot clears.
         """
         ctx = self._require_ctx()
-
         R = int(ctx['R'])
         epn = int(ctx['E']) // R
         local_grads = (local_gate_grad, local_up_grad, local_down_grad)
@@ -1181,28 +1210,21 @@ class Buffer:
 
         if not async_finish:
             self._run_reduce_grad_on_current_stream(
-                ctx,
-                plan.experts_to_copy,
-                grad_reduce_args,
+                ctx, plan.experts_to_copy, grad_reduce_args,
             )
             return None
 
         main_stream = torch.cuda.current_stream()
         comm = self._comm_stream
         assert comm is not None, "MoonEP Buffer communication stream is not initialized"
-
         self._record_streams(
             (plan.experts_to_copy, *local_grads, *reduce_buffers), comm,
         )
         input_ready = main_stream.record_event()
         comm.wait_event(input_ready)
-
         with torch.cuda.stream(comm):
             self._run_reduce_grad_on_current_stream(
-                ctx,
-                plan.experts_to_copy,
-                grad_reduce_args,
+                ctx, plan.experts_to_copy, grad_reduce_args,
             )
             done = comm.record_event()
-
         return done

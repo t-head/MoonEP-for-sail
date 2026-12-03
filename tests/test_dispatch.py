@@ -123,7 +123,21 @@ LARGE_DISPATCH_CASES = [
         epn=14,
         H=7168,
         num_sms=32,
-    )
+    ),
+    # The shape the ZW-M890P numbers are quoted at: E = 896 experts over 8
+    # ranks, so 112 per rank. `epn` is per-rank, hence E only comes out at 896
+    # for R=8 and the case is pinned there -- on any other world size it would
+    # be measuring a different model.
+    KernelCase(
+        "e896_h3584_k16_s8192_8rank",
+        S=8192,
+        K=16,
+        epn=112,
+        H=3584,
+        num_sms=32,
+        min_R=8,
+        max_R=8,
+    ),
 ]
 
 

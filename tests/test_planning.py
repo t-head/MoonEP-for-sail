@@ -111,6 +111,15 @@ PLANNING_CASES = [
         bias_ratio=2.0,
         seed=14001,
     ),
+    # The three step1_* cases below pin planning's step-1 chunk/tile paths, which
+    # need a large expert count to produce more than one chunk per CTA. They are
+    # parameterized by `epn`, so E = R * epn grows with the world size, and
+    # planning's smem scratch is dominated by (E + 1) * (warps + 1): at R = 16
+    # they would ask for 336-420 KB and trip the opt-in smem assert. Capping them
+    # at R <= 8 loses no coverage, because the paths they exercise are selected by
+    # E alone and E = 2048-2560 at R = 8 already triggers every one of them. A
+    # production group keeps E fixed and shrinks epn as R grows (see bench_comm's
+    # TOTAL_EXPERTS), so it never walks into this.
     KernelCase(
         "step1_cross_cta_group",
         S=1024,
@@ -119,6 +128,7 @@ PLANNING_CASES = [
         H=16,
         num_sms=8,
         token_padding=1,
+        max_R=8,
     ),
     KernelCase(
         "step1_multi_chunk_full_tile",
@@ -128,6 +138,7 @@ PLANNING_CASES = [
         H=16,
         num_sms=1,
         token_padding=1,
+        max_R=8,
     ),
     KernelCase(
         "step1_segment_tail_full_tile",
@@ -138,6 +149,7 @@ PLANNING_CASES = [
         num_sms=2,
         token_padding=1,
         min_R=4,
+        max_R=8,
     ),
     KernelCase(
         "experts_gt_block_size",
@@ -200,6 +212,19 @@ PLANNING_CASES = [
         num_sms=1,
         token_padding=8,
         routing="single_expert",
+    ),
+    # Production-like shape pinned to 8 ranks: epn=112, E=896, K=16, S=8192,
+    # H=3584. Exercises the full planning kernel at production scale with
+    # balanced random routing at the production expert shape.
+    KernelCase(
+        "e896_h3584_k16_s8192_8rank",
+        S=8192,
+        K=16,
+        epn=112,
+        H=3584,
+        num_sms=32,
+        min_R=8,
+        max_R=8,
     ),
 ]
 

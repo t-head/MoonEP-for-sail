@@ -10,11 +10,20 @@ from tests.generate_topk_routing import generate_topk_routing
 
 DEFAULT_TOKEN_PADDING = 128
 
+
+def local_device() -> int:
+    """CUDA device index for this process.
+
+    Distinct from the EP rank as soon as the group spans more than one node:
+    torchrun numbers RANK globally but LOCAL_RANK per node, and only the latter
+    indexes this host's devices. Tests keep using the global rank for EP
+    identity (expert ownership, `rank * epn`, ...) and take their tensors on
+    the current device, which this indexes.
+    """
+    return int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
+
+
 _ACTIVE_BUFFERS = []
-
-
-def local_device_index() -> int:
-    return int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", 0)))
 
 
 def _align_up(x: int, alignment: int) -> int:

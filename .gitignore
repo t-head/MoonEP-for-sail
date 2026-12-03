@@ -2,6 +2,4 @@ __pycache__/
 *.pyc
 *.so
 *.egg-info/
-*.ncu-rep
-*.nsys-rep
 build/**

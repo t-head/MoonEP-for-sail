@@ -1,0 +1,269 @@
+#pragma once
+
+// MoonEP combine kernel (C++ port of moonep/combine.py).
+//
+// Gathers this rank's tokens back from the peer ranks' NVL shards and K-sums
+// them into the token-major output. Also serves as dispatch bwd (summing each
+// token's K dispatched grad copies).
+//
+// The payload rows live on peer ranks, so this kernel is read-bound over NVLink
+// and its throughput is set by how many bytes it keeps in flight. PPU bulk
+// loads accumulate rows in registers; the fallback stages rows through shared
+// memory with a multi-stage cp.async pipeline.
+//
+// Accumulation stays fp32 in registers with element idx = j*NumThreads + tid,
+// and runs in ascending k order per token, which keeps the add order identical
+// to the CuTe DSL implementation (and hence its numerics) regardless of how the
+// rows were staged.
+//
+// Dedup contract: non-negative `dst` entries pull one NVL row and accumulate it.
+// Negative entries encode -raw_dst-1 for duplicate top-k entries whose payload
+// was already pre-reduced into the primary slot by the combine prologue, so the
+// hidden path skips them; the weight gather still decodes the raw slot (route
+// weights are per-topk and never deduplicated).
+//
+// The entry cross_rank_barrier publishes the locally staged rows before any peer
+// rank's rows are read.
+
+#include <moonep/common/moonep_common.cuh>
+
+namespace moonep {
+
+template <int H, int R, int S, int K, int NvS, int NvSPadded, int MetaStride,
+          int NumSms, int NumThreads, int Stages, bool WithWeights, bool PdlLaunch,
+          int BulkU = 1>
+__global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
+                             int* output_sk,                  // int32 view of fp32 [S, K]
+                             const __ppu_bfloat16* hidden,     // bf16 [R*NvSPadded, H]
+                             int* meta,                       // int32 [R*MetaStride]
+                             const int* dst,                  // int32 [S*K]
+                             int* bar,                        // int32 [1] grid barrier
+                             int rank, int weights_off, int barrier_off) {
+    constexpr int H_PER_THR = H / NumThreads;
+    constexpr int H_BYTES = H * static_cast<int>(sizeof(__ppu_bfloat16));
+    const int tid = static_cast<int>(threadIdx.x);
+
+    // smem: Stages row buffers for the cp.async pipeline.
+    extern __shared__ __align__(16) char smem_raw[];
+    __ppu_bfloat16* stage_base = reinterpret_cast<__ppu_bfloat16*>(smem_raw);
+
+    // Entry barrier: every peer rank's combine staging is visible to us.
+    cross_rank_barrier(meta, MetaStride, barrier_off, rank, R,
+                       bar, NumSms, NumThreads, tid);
+
+    constexpr int tpb = (S + NumSms - 1) / NumSms;
+    const int s_beg = static_cast<int>(blockIdx.x) * tpb;
+    const int s_end = (s_beg + tpb) < S ? (s_beg + tpb) : S;
+
+#ifdef MOONEP_HAS_PPU_BULK
+    if constexpr (H_BYTES % MOONEP_BULK_BYTES == 0) {
+        // PPU: pull peer rows into registers with remote bulk copy and K-sum them
+        // there. bulk_load* targets registers, never smem, so the cp.async
+        // pipeline below does not apply and the latency -- ~2.6 us for a remote
+        // bulk load -- has to be covered by concurrency instead. A standalone
+        // sweep of this link needs ~4 chunks in flight per warp at 39 CTAs x 16
+        // warps to reach its 343 GB/s ceiling, so that is what this aims for.
+        //
+        // The loop nest is what makes that affordable. A warp owns whole tokens
+        // and unrolls over the row's 512 B chunks, with k *outside* the unroll:
+        // for each k it issues BulkU loads, folds them into BulkU accumulators,
+        // and moves on. In flight is BulkU, and the register cost is BulkU uint4
+        // plus BulkU fp32 octets -- not BulkU*K uint4, which is what a k-inside
+        // unroll would need and what made a wider window spill.
+        //
+        // No de-interleave anywhere: a bulk op deals a chunk's 128 ints to lanes
+        // stride-32 (lane L holds ints L, 32+L, 64+L, 96+L), and load and store
+        // use the same mapping, so summing the raw uint4s and storing them back
+        // lands every element where it belongs. Summation is ascending in k,
+        // matching the DSL numerics; drank == rank takes the local bulk load.
+        constexpr int CHUNK_BF16 = MOONEP_BULK_BYTES / 2;   // 256 bf16 per chunk
+        constexpr int NCHUNK = H / CHUNK_BF16;
+        constexpr int NWARPS = NumThreads / 32;
+        const int warp = tid >> 5;
+        // Only the validated EP64/BulkU=2 specialization uses chunk striping.
+        // Every other R/BulkU combination keeps the original one-warp-per-token
+        // schedule, including an explicitly forced BulkU=2 at smaller EP sizes.
+        constexpr int WARPS_PER_TOKEN = (R == 64 and BulkU == 2) ? 8 : 1;
+        static_assert(NWARPS % WARPS_PER_TOKEN == 0);
+        constexpr int TOKEN_GROUPS = NWARPS / WARPS_PER_TOKEN;
+        const int token_group = warp / WARPS_PER_TOKEN;
+        const int chunk_warp = warp % WARPS_PER_TOKEN;
+
+        // Warps in one token group own disjoint chunk windows, so they need no
+        // reduction or synchronization: each output chunk still has one warp
+        // and folds valid rows in ascending k order. WARPS_PER_TOKEN=1 compiles
+        // to the original schedule. At BulkU=2/H=3584, eight warps fully expose
+        // the seven chunk windows (one warp is idle), at the cost of reducing
+        // concurrently active tokens from 32 to 4.
+        for (int s = s_beg + token_group; s < s_end; s += TOKEN_GROUPS) {
+            const int sK = s * K;
+            for (int c0 = chunk_warp * BulkU; c0 < NCHUNK;
+                 c0 += WARPS_PER_TOKEN * BulkU) {
+                float acc[BulkU][8];
+                #pragma unroll
+                for (int u = 0; u < BulkU; ++u)
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        acc[u][e] = 0.0f;
+
+                for (int k = 0; k < K; ++k) {
+                    const int dv = dst[sK + k];
+                    if (dv < 0)
+                        continue;
+                    const int drank = dv / NvS;
+                    const long long srow = static_cast<long long>(drank) * NvSPadded
+                                           + (dv - drank * NvS);
+                    const __ppu_bfloat16* row = hidden + srow * H;
+                    const bool remote = drank != rank;
+
+                    uint4 v[BulkU];
+                    #pragma unroll
+                    for (int u = 0; u < BulkU; ++u) {
+                        const int c = c0 + u;
+                        if (c >= NCHUNK)
+                            break;
+                        const void* g = row + static_cast<long long>(c) * CHUNK_BF16;
+                        if (remote)
+                            bulk_load_remote(v[u], g);
+                        else
+                            bulk_load(v[u], g);
+                    }
+                    #pragma unroll
+                    for (int u = 0; u < BulkU; ++u) {
+                        if (c0 + u >= NCHUNK)
+                            break;
+                        const unsigned* w = reinterpret_cast<const unsigned*>(&v[u]);
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const float2 f = __bfloat1622float2(
+                                *reinterpret_cast<const __ppu_bfloat162*>(&w[e]));
+                            acc[u][2 * e] += f.x;
+                            acc[u][2 * e + 1] += f.y;
+                        }
+                    }
+                }
+
+                #pragma unroll
+                for (int u = 0; u < BulkU; ++u) {
+                    const int c = c0 + u;
+                    if (c >= NCHUNK)
+                        break;
+                    uint4 o;
+                    unsigned* ow = reinterpret_cast<unsigned*>(&o);
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const __ppu_bfloat162 b2 = __float22bfloat162_rn(
+                            make_float2(acc[u][2 * e], acc[u][2 * e + 1]));
+                        ow[e] = *reinterpret_cast<const unsigned*>(&b2);
+                    }
+                    bulk_store_local(output + static_cast<long long>(s) * H
+                                     + static_cast<long long>(c) * CHUNK_BF16, o);
+                }
+            }
+        }
+    } else
+#endif
+    {
+    // Multi-stage staging with cp.async. The fallback is latency-bound on the
+    // NVLink read, so a pipeline supplies the throughput; reading rows straight into
+    // registers exposes the full fill latency once per row because the
+    // accumulate depends on the load.
+    //
+    // cp.async is a per-thread instruction, so the whole CTA issues a row
+    // cooperatively (a strided int4
+    // loop, which needs no relation between ROW_I4 and NumThreads) and every
+    // thread walks the issue cursor rather than electing thread 0. And
+    // `wait_group` only observes the calling thread's own groups, so the stage
+    // handoff is fenced with __syncthreads() on both sides: once for the staged
+    // row to be visible to the threads that did not copy that part of it, once
+    // for every thread to be done reading before the stage is refilled.
+    //
+    // Completion tracking relies on the per-thread group count being exactly
+    // `Stages` at every wait: the prefill commits Stages groups and each
+    // consumed row retires one and commits one, so `wait_group<Stages - 1>`
+    // always retires precisely the stage about to be read. That invariant is
+    // why issue_next() commits a group even after the row stream is exhausted --
+    // an empty group completes immediately and keeps the count aligned.
+    constexpr int ROW_I4 = H_BYTES / 16;
+    int4* stage4 = reinterpret_cast<int4*>(smem_raw);
+
+    int si = s_beg, ki = 0, seq_issue = 0;
+    auto issue_next = [&]() {
+        while (si < s_end) {
+            if (ki >= K) {
+                ++si;
+                ki = 0;
+                continue;
+            }
+            const int dv = dst[si * K + ki];
+            ++ki;
+            if (dv >= 0) {
+                const int drank = dv / NvS;
+                const int loff = dv - drank * NvS;
+                const long long srow =
+                    static_cast<long long>(drank) * NvSPadded + loff;
+                const int4* g =
+                    reinterpret_cast<const int4*>(hidden + srow * H);
+                int4* s = stage4 + static_cast<long long>(seq_issue % Stages) * ROW_I4;
+                for (int i = tid; i < ROW_I4; i += NumThreads)
+                    cp_async_cg_shared_global_16(s + i, g + i);
+                break;
+            }
+        }
+        cp_async_commit_group();
+        ++seq_issue;
+    };
+
+    for (int i = 0; i < Stages; ++i)
+        issue_next();
+
+    int seq_cons = 0;
+    float acc[H_PER_THR];
+    for (int s = s_beg; s < s_end; ++s) {
+        const int sK = s * K;
+        for (int j = 0; j < H_PER_THR; ++j)
+            acc[j] = 0.0f;
+
+        int n = 0;
+        for (int k = 0; k < K; ++k)
+            if (dst[sK + k] >= 0)
+                ++n;
+
+        for (int t = 0; t < n; ++t) {
+            const int st = seq_cons % Stages;
+            cp_async_wait_group<Stages - 1>();
+            __syncthreads();
+
+            const __ppu_bfloat16* row = stage_base + static_cast<long long>(st) * H;
+            for (int j = 0; j < H_PER_THR; ++j)
+                acc[j] += __bfloat162float(row[j * NumThreads + tid]);
+
+            // All threads are done with this stage; everyone helps refill it.
+            __syncthreads();
+            issue_next();
+            ++seq_cons;
+        }
+
+        __ppu_bfloat16* orow = output + static_cast<long long>(s) * H;
+        for (int j = 0; j < H_PER_THR; ++j)
+            orow[j * NumThreads + tid] = __float2bfloat16(acc[j]);
+    }
+    }
+
+    // Weight gather (bwd only): decode the raw slot, including duplicates.
+    if (WithWeights) {
+        const int sk_beg = s_beg * K;
+        const int sk_end = s_end * K;
+        for (int sk = sk_beg + tid; sk < sk_end; sk += NumThreads) {
+            int raw = dst[sk];
+            if (raw < 0)
+                raw = -raw - 1;
+            const int drank = raw / NvS;
+            const int loff = raw - drank * NvS;
+            output_sk[sk] =
+                meta[static_cast<long long>(drank) * MetaStride + weights_off + loff];
+        }
+    }
+}
+
+}  // namespace moonep
