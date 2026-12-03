@@ -673,6 +673,7 @@ def main():
         print(f"Sweeping {len(configs)} configs...", flush=True)
 
     results = []
+    failed_configs = 0
     csv_writer = None
     csv_file = None
     csv_header = [
@@ -750,9 +751,9 @@ def main():
             finally:
                 cleanup_ctx()
 
-        # Hard global sync so idle ranks don't race ahead and so failures
-        # in one group don't leave the next config wedged.
-        dist.barrier()
+        failure_flags = [None] * world_size
+        dist.all_gather_object(failure_flags, int(in_group and res is None))
+        failed_configs += int(any(failure_flags))
 
         if world_rank == 0:
             if res is not None:
@@ -864,6 +865,8 @@ def main():
             print(f"Wrote CSV to {args.out}", flush=True)
 
     dist.destroy_process_group()
+    if failed_configs:
+        raise SystemExit(f"{failed_configs} benchmark configuration(s) failed")
 
 
 if __name__ == "__main__":
