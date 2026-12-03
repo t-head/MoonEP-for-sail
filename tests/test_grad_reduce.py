@@ -28,7 +28,7 @@ import torch.distributed as dist
 from moonep import Buffer
 from moonep.buffer import create_nvl_dist_tensor, pad_to_granularity
 from moonep.grad_reduce import launch_grad_reduce
-from tests.kernel_test_utils import local_device_index
+from tests.kernel_test_utils import local_device
 
 
 # Padding must remain unchanged after reduction and consumed-slot clearing.
@@ -412,7 +412,7 @@ def dist_env():
     if owns_process_group:
         dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
-    torch.cuda.set_device(local_device_index())
+    torch.cuda.set_device(local_device())
     R = dist.get_world_size()
     if R < 2:
         if owns_process_group:
@@ -421,7 +421,7 @@ def dist_env():
 
     yield rank, R
 
-    dist.barrier(device_ids=[local_device_index()])
+    dist.barrier(device_ids=[local_device()])
     if owns_process_group:
         dist.destroy_process_group()
 
@@ -456,6 +456,8 @@ def run_case(rank, R, case):
     Hp = case["Hp"]
     num_sms = case["num_sms"]
     seed = case.get("seed", 0)
+    if case.get("plan") == "fan_in" and 2 * R > epn:
+        pytest.skip(f"fan_in requires epn >= 2R, got epn={epn}, R={R}")
 
     reduce_buffers, reduce_full = _make_reduce_pool(
         rank, R, epn, H, Hp,
@@ -480,7 +482,7 @@ def run_case(rank, R, case):
         reduce_full[rank].fill_(PADDING_SENTINEL)
         reduce_buffers[rank].copy_(slot_fn(rank))
         torch.cuda.synchronize()
-        dist.barrier(device_ids=[local_device_index()])
+        dist.barrier(device_ids=[local_device()])
 
         launch_grad_reduce(
             local_expert_grads,
@@ -494,7 +496,7 @@ def run_case(rank, R, case):
             grid_sync_bar=ctx['grid_sync_bar'],
         )
         torch.cuda.synchronize()
-        dist.barrier(device_ids=[local_device_index()])
+        dist.barrier(device_ids=[local_device()])
 
         _verify(rank, R, epn, plan, grads_fn, slot_fn,
                 local_expert_grads, reduce_buffers,
@@ -507,7 +509,7 @@ def run_case(rank, R, case):
                 f"H={H}, Hp={Hp}, num_sms={num_sms}"
             )
 
-        dist.barrier(device_ids=[local_device_index()])
+        dist.barrier(device_ids=[local_device()])
     finally:
         buffer.destroy()
 
@@ -554,7 +556,7 @@ def test_grad_reduce_repeated_launch(dist_env, shape):
             reduce_full[rank].fill_(PADDING_SENTINEL)
             reduce_buffers[rank].copy_(slot_fn(rank))
             torch.cuda.synchronize()
-            dist.barrier(device_ids=[local_device_index()])
+            dist.barrier(device_ids=[local_device()])
 
             launch_grad_reduce(
                 local_expert_grads,
@@ -568,7 +570,7 @@ def test_grad_reduce_repeated_launch(dist_env, shape):
                 grid_sync_bar=ctx['grid_sync_bar'],
             )
             torch.cuda.synchronize()
-            dist.barrier(device_ids=[local_device_index()])
+            dist.barrier(device_ids=[local_device()])
 
             _verify(rank, R, epn, plan, grads_fn, slot_fn,
                     local_expert_grads, reduce_buffers,
@@ -577,7 +579,7 @@ def test_grad_reduce_repeated_launch(dist_env, shape):
 
         if rank == 0:
             print(f"  [PASS] repeated_launch: R={R}, rounds={len(rounds)}")
-        dist.barrier(device_ids=[local_device_index()])
+        dist.barrier(device_ids=[local_device()])
     finally:
         buffer.destroy()
 

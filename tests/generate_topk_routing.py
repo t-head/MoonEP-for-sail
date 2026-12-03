@@ -42,3 +42,36 @@ def generate_topk_routing(S, K, E, R, bias_ratio, dev, seed, rank=0):
 
     tpe = torch.bincount(topk.flatten(), minlength=E).to(torch.int32)
     return topk, tpe
+
+
+def _maxvio_for_sigma(sigma, S, K, E, R, dev):
+    """Realized MaxVio of the lognormal routing at the given sigma, using the
+    benchmark's fixed seeds (1234 shared, per-rank local) — deterministic."""
+    total = torch.zeros(E, dtype=torch.int64, device=dev)
+    for r in range(R):
+        _, tpe = generate_topk_routing(S, K, E, R, sigma, dev, 1234, rank=r)
+        total += tpe.to(torch.int64)
+    return total.max().item() / (total.sum().item() / E) - 1.0
+
+
+def solve_sigma_for_maxvio(target, S, K, E, R, dev):
+    """Log-scale bisection for the lognormal sigma whose realized MaxVio best
+    matches `target`. Returns (sigma, realized_maxvio). If the target is below
+    the uniform-sampling noise floor, returns the smallest sigma tried."""
+    lo, hi = 1e-5, 10.0
+    mv_lo = _maxvio_for_sigma(lo, S, K, E, R, dev)
+    if mv_lo >= target:
+        return lo, mv_lo
+    best_sigma, best_mv = lo, mv_lo
+    for _ in range(60):
+        mid = (lo * hi) ** 0.5
+        mv = _maxvio_for_sigma(mid, S, K, E, R, dev)
+        if abs(mv - target) < abs(best_mv - target):
+            best_sigma, best_mv = mid, mv
+        if abs(mv - target) <= max(0.02 * target, 0.005):
+            return mid, mv
+        if mv < target:
+            lo = mid
+        else:
+            hi = mid
+    return best_sigma, best_mv

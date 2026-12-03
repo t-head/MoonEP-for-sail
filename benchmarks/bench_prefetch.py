@@ -6,6 +6,7 @@ Run with:
 """
 
 import argparse
+import math
 import os
 import sys
 
@@ -32,15 +33,32 @@ K3_MXFP4_WEIGHTS = [
     {"pack": 2},                          # down packed -> (H, I/2)
 ]
 K3_MXFP4_SCALES = [
-    {"scale": True},                      # gate scale  -> (128, 2688)
-    {"scale": True},                      # up scale
-    {"scale": True},                      # down scale
+    {"scale": "mxfp4"},                  # gate scale  -> (128, 2688)
+    {"scale": "mxfp4"},                  # up scale
+    {"scale": "mxfp4"},                  # down scale
+]
+K3_FP8_WEIGHTS = [
+    {"transposed": True},                 # gate -> (I, H)
+    {"transposed": True},                 # up   -> (I, H)
+    {},                                     # down -> (H, I)
+]
+K3_FP8_BLOCK_SCALES = [
+    {"scale": "block", "transposed": True, "dtype": torch.float32},
+    {"scale": "block", "transposed": True, "dtype": torch.float32},
+    {"scale": "block", "dtype": torch.float32},
+]
+K3_FP8_CHANNEL_SCALES = [
+    {"scale": "channel", "transposed": True, "dtype": torch.float32},
+    {"scale": "channel", "transposed": True, "dtype": torch.float32},
+    {"scale": "channel", "dtype": torch.float32},
 ]
 
 _DT_LABEL = {
     torch.bfloat16: "bf16",
     torch.int8: "i8",
     torch.uint8: "u8",
+    torch.float8_e4m3fn: "f8e4m3",
+    torch.float8_e5m2: "f8e5m2",
 }
 _DT_LABEL_TO_TORCH = {v: k for k, v in _DT_LABEL.items()}
 
@@ -96,16 +114,37 @@ DEFAULT_CASES = [
      "weight_parts": K3_MXFP4_WEIGHTS,
      "scale_parts": K3_MXFP4_SCALES,
      "counts": [3, 0, 2, 1, 3, 0, 2, 1]},
+    {"label": "k3_layer_fp8_block", "epn": 8, "H": EXP_H, "Hp": EXP_HP,
+     "dtype": torch.float8_e4m3fn,
+     "weight_parts": K3_FP8_WEIGHTS,
+     "scale_parts": K3_FP8_BLOCK_SCALES,
+     "counts": [3, 0, 2, 1, 3, 0, 2, 1]},
+    {"label": "k3_layer_fp8_channel", "epn": 8, "H": EXP_H, "Hp": EXP_HP,
+     "dtype": torch.float8_e4m3fn,
+     "weight_parts": K3_FP8_WEIGHTS,
+     "scale_parts": K3_FP8_CHANNEL_SCALES,
+     "counts": [3, 0, 2, 1, 3, 0, 2, 1]},
+    {"label": "k3_layer_int8_channel", "epn": 8, "H": EXP_H, "Hp": EXP_HP,
+     "dtype": torch.int8,
+     "weight_parts": K3_FP8_WEIGHTS,
+     "scale_parts": K3_FP8_CHANNEL_SCALES,
+     "counts": [3, 0, 2, 1, 3, 0, 2, 1]},
 ]
 
 
-def derive_extents(H, Hp, part):
-    if part.get("scale"):
+def derive_shape(H, Hp, part):
+    scale = part.get("scale")
+    if scale == "mxfp4":
         # One ue8m0 byte per 32 values, re-cut into whole 128x128 tiles and
         # padded in 4096-column units so the default epn=8 VMM chunk is aligned.
         nbytes = H * Hp // 32
         return 128, ((nbytes // 128 + 4095) // 4096) * 4096
     out, contracted = (Hp, H) if part.get("transposed") else (H, Hp)
+    if scale == "block":
+        assert out % 128 == 0 and contracted % 128 == 0
+        return out // 128, contracted // 128
+    if scale == "channel":
+        return (out,)
     return out, contracted // int(part.get("pack", 1))
 
 
@@ -118,8 +157,8 @@ def resolve_parts(case):
     def resolve(parts):
         resolved = []
         for part in parts:
-            th, thp = derive_extents(H, Hp, part)
-            resolved.append((th, thp, part.get("dtype", default_dt)))
+            shape = derive_shape(H, Hp, part)
+            resolved.append((shape, part.get("dtype", default_dt)))
         return resolved
 
     weights = resolve(weight_parts)
@@ -129,6 +168,10 @@ def resolve_parts(case):
 
 
 def fill_random(shape, dtype, gen, dev="cuda"):
+    if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return torch.randint(
+            0, 256, shape, dtype=torch.uint8, device=dev, generator=gen
+        ).view(dtype)
     if dtype.is_floating_point:
         return torch.randn(shape, dtype=dtype, device=dev, generator=gen)
     info = torch.iinfo(dtype)
@@ -163,16 +206,17 @@ def bench_case(case, args, rank, R):
     E = R * epn
     weight_parts, scale_parts = resolve_parts(case)
     parts = (*weight_parts, *scale_parts)
-    th0, _thp0, dt0 = weight_parts[0]
+    shape0, dt0 = weight_parts[0]
     counts = case.get("counts") or [int(case.get("nremote", 1))] * epn
     num_sms = NUM_SMS
 
-    for th, thp, _dt in parts:
-        assert th % 128 == 0 and thp % 128 == 0, \
-            f"{case['label']}: derived extents must be multiples of 128, " \
-            f"got ({th}, {thp})"
-        assert pad_dim0_for_alignment([epn, th, thp], _dt) == epn, \
-            f"{case['label']}: fixed-epn VMM chunk must be aligned"
+    for shape, _dt in weight_parts:
+        assert len(shape) == 2 and all(dim % 128 == 0 for dim in shape), \
+            f"{case['label']}: weight extents must be multiples of 128, got {shape}"
+    for shape, dt in scale_parts:
+        scale_nbytes = math.prod(shape) * dt.itemsize
+        assert math.prod(shape) > 1 and scale_nbytes % 16 == 0, \
+            f"{case['label']}: scale extent must be non-scalar and 16B aligned, got {shape}"
     assert len(counts) == epn, f"{case['label']}: counts must have epn={epn} entries"
     assert all(0 <= c < R for c in counts), f"{case['label']}: each count must be in [0, R)"
 
@@ -181,13 +225,23 @@ def bench_case(case, args, rank, R):
     def make_tensors(resolved_parts, tensor_offset):
         locals_ = []
         pools = []
-        for i, (th, thp, dt) in enumerate(resolved_parts):
+        for i, (shape, dt) in enumerate(resolved_parts):
             gen = torch.Generator(device=dev).manual_seed(
                 321 + rank + tensor_offset + i
             )
-            locals_.append(fill_random((epn, th, thp), dt, gen, dev))
-            pool = create_nvl_dist_tensor([epn, th, thp], dt, rank, R)
-            pools.append(pool.view(R, epn, th, thp))
+            locals_.append(fill_random((epn, *shape), dt, gen, dev))
+            padded_epn = pad_dim0_for_alignment([epn, *shape], dt)
+            pool = create_nvl_dist_tensor([padded_epn, *shape], dt, rank, R)
+            expert_numel = math.prod(shape)
+            inner_strides = []
+            running = 1
+            for dim in reversed(shape):
+                inner_strides.insert(0, running)
+                running *= dim
+            pools.append(pool.as_strided(
+                (R, epn, *shape),
+                (padded_epn * expert_numel, expert_numel, *inner_strides),
+            ))
         return tuple(locals_), tuple(pools)
 
     local_weights, prefetch_buffers = make_tensors(weight_parts, 0)
@@ -199,7 +253,7 @@ def bench_case(case, args, rank, R):
 
     buffer = Buffer(
         S=1,
-        H=th0,
+        H=shape0[0],
         K=1,
         E=E,
         num_ep_ranks=R,
@@ -264,7 +318,7 @@ def bench_case(case, args, rank, R):
     # These are logical payload bytes, not measured physical HBM traffic.
     active_experts = sum(c > 0 for c in counts)
     slots = int(sum(counts))
-    per_slot = sum(th * thp * dt.itemsize for th, thp, dt in parts)
+    per_slot = sum(math.prod(shape) * dt.itemsize for shape, dt in parts)
     owner_payload_bytes = (active_experts + slots) * per_slot
     bw_gbs = owner_payload_bytes / worst_us * 1e6 / 1e9 if worst_us > 0 else 0.0
     # With one owner, total sent bytes >= any rank's received bytes, so this
@@ -274,7 +328,7 @@ def bench_case(case, args, rank, R):
     dist.barrier(device_ids=[torch.cuda.current_device()])
     buffer.destroy()
     dt_label = (_DT_LABEL.get(dt0, str(dt0))
-                if len({dt for _, _, dt in parts}) == 1 else "mix")
+                if len({dt for _, dt in parts}) == 1 else "mix")
     return (worst_us, owner_payload_bytes / 1e6, bw_gbs, comm_gbs, E,
             slots, len(parts), dt_label, int(case["H"]), int(case["Hp"]))
 
@@ -301,7 +355,7 @@ def parse_args():
     parser.add_argument("--dtype", choices=sorted(_DT_LABEL_TO_TORCH),
                         default="bf16",
                         help="Element type of the prefetched tensor "
-                             "(u8 = packed MXFP4 or its ue8m0 scales)")
+                             "(u8 = packed MXFP4; f8e4m3/f8e5m2 = FP8)")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--owner-rank", type=int, default=1,

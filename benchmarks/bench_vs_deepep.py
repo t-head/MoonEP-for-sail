@@ -49,7 +49,11 @@ import time
 import torch
 import torch.distributed as dist
 
-from tests.generate_topk_routing import generate_topk_routing
+from tests.generate_topk_routing import (
+    _maxvio_for_sigma,
+    generate_topk_routing,
+    solve_sigma_for_maxvio,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -80,39 +84,6 @@ def gbps(S, K, H, us):
     return S * K * H * 2 / (us * 1e-6) / 1e9
 
 
-def _maxvio_for_sigma(sigma, S, K, E, R, dev):
-    """Realized MaxVio of the lognormal routing at the given sigma, using the
-    benchmark's fixed seeds (1234 shared, per-rank local) — deterministic."""
-    total = torch.zeros(E, dtype=torch.int64, device=dev)
-    for r in range(R):
-        _, tpe = generate_topk_routing(S, K, E, R, sigma, dev, 1234, rank=r)
-        total += tpe.to(torch.int64)
-    return total.max().item() / (total.sum().item() / E) - 1.0
-
-
-def solve_sigma_for_maxvio(target, S, K, E, R, dev):
-    """Log-scale bisection for the lognormal sigma whose realized MaxVio best
-    matches `target`. Returns (sigma, realized_maxvio). If the target is below
-    the uniform-sampling noise floor, returns the smallest sigma tried."""
-    lo, hi = 1e-5, 10.0
-    mv_lo = _maxvio_for_sigma(lo, S, K, E, R, dev)
-    if mv_lo >= target:
-        return lo, mv_lo
-    best_sigma, best_mv = lo, mv_lo
-    for _ in range(60):
-        mid = (lo * hi) ** 0.5
-        mv = _maxvio_for_sigma(mid, S, K, E, R, dev)
-        if abs(mv - target) < abs(best_mv - target):
-            best_sigma, best_mv = mid, mv
-        if abs(mv - target) <= max(0.02 * target, 0.005):
-            return mid, mv
-        if mv < target:
-            lo = mid
-        else:
-            hi = mid
-    return best_sigma, best_mv
-
-
 # ---------------------------------------------------------------------------
 # MoonEP — public Buffer API for dispatch/combine; kernel-level launches for
 # the separate planning/prefetch measurements (prefetch uses the same
@@ -137,9 +108,9 @@ class MoonEPRunner:
 
         self.epn = E // R
         self.hp = hp
-        assert pad_dim0_for_alignment(
+        self.padded_epn = pad_dim0_for_alignment(
             [self.epn, H, hp], torch.bfloat16
-        ) == self.epn, "prefetch pool chunk must be VMM aligned"
+        )
 
         # grad_reduce is not on the
         # MoE critical path (overlappable with subsequent compute) and is not
@@ -153,10 +124,13 @@ class MoonEPRunner:
                 )
             )
             pool = create_nvl_dist_tensor(
-                [self.epn, H, hp], torch.bfloat16,
+                [self.padded_epn, H, hp], torch.bfloat16,
                 self.rank, R, group=group,
             )
-            self.prefetch_buffers.append(pool.view(R, self.epn, H, hp))
+            self.prefetch_buffers.append(pool.as_strided(
+                (R, self.epn, H, hp),
+                (self.padded_epn * H * hp, H * hp, hp, 1),
+            ))
         torch.cuda.synchronize()
         dist.barrier(group=group)
 
@@ -336,7 +310,7 @@ def main():
     dist.init_process_group(backend='nccl')
     rank = dist.get_rank()
     R = dist.get_world_size()
-    assert R == 8, f'ep=8 only: world_size must be 8, got {R}'
+    assert R <= 128, f'MoonEP supports at most 128 EP ranks, got {R}'
     group = dist.group.WORLD
     dev = torch.device(f'cuda:{local_rank}')
 
@@ -413,7 +387,8 @@ def main():
                 # out ~= 0 — i.e. v2's layout cost is negligible. No prefetch op.
                 plan_us = max(d_f - d_b, 0.0)
                 pf, pf_gbps = 0.0, 0.0
-            rows.append(dict(lib=lib, ep=R, E=E, H=H, K=K, sigma=sigma,
+            rows.append(dict(lib=lib, ep=R, E=E, H=H, K=K,
+                             num_sms=args.num_sms, sigma=sigma,
                              target_maxvio=target, maxvio=maxvio,
                              plan_us=plan_us, pf_us=pf, pf_gbps=pf_gbps,
                              max_send=getattr(runner, 'max_send', 0),
@@ -570,11 +545,13 @@ def plot_rows(rows, path):
              '(overlappable with subsequent compute) and is not included '
              'in this benchmark.',
              ha='center', fontsize=8.5, style='italic', color='#444444')
+    ep = rows[0]['ep']
     E = rows[0]['E']
     H = rows[0]['H']
     K = rows[0]['K']
-    fig.suptitle(f'MoonEP vs DeepEP v2 — ep=8, E={E}, H={H}, K={K}, '
-                 f'S=8192/rank, 32 SMs', fontsize=11)
+    num_sms = rows[0]['num_sms']
+    fig.suptitle(f'MoonEP vs DeepEP v2 — ep={ep}, E={E}, H={H}, K={K}, '
+                 f'S=8192/rank, {num_sms} SMs', fontsize=11)
     fig.tight_layout(rect=[0, 0.055, 1, 0.96])
     fig.savefig(path, dpi=150)
 

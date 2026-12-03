@@ -1,4 +1,8 @@
-# MoonEP
+# MoonEP-for-sail
+
+## Overview
+
+This repository is a PPU-oriented fork of MoonEP.
 
 MoonEP is an Expert Parallelism communication library that keeps token loads perfectly balanced across ranks via dynamic redundant experts.
 
@@ -7,34 +11,98 @@ MoonEP is an Expert Parallelism communication library that keeps token loads per
 1. **Perfect balance**: every rank receives exactly `S × K` tokens, no matter how skewed the routing is. A small number of redundant experts is planned online from the current router outputs and prefetched before expert computation; their gradients are reduced back to their home ranks in the backward pass.
 2. **Online planning**: a near-optimal GPU planning kernel with negligible overhead
 3. **Zero copy and static shapes**: fused permute/unpermute — tokens are sent directly to their expert-grouped positions on remote ranks and buffer views are returned to the computation. Only a fixed `S × K` buffer is needed, and statically known shapes eliminate per-layer MoE host synchronization.
+4. **PPU-specific extensions and optimizations**:
+   - PCCL integration.
+   - PPU bulk-copy kernels tuned for low-SM operation and EP64 combine.
+   - An ltOki remote-DMA weight-prefetch backend on supported PPU targets.
+   - Expert-weight prefetch supports BF16, INT8, FP8 (E4M3/E5M2), and packed MXFP4.
+   - Optional block-wise or channel-wise scales for quantized weights.
+   - Up to six weight/scale tensor pairs can be fused into a single launch.
 
 ## Performance
 
-Both benchmarks run on H20 with EP=8, sweeping the router imbalance:
+### Benchmark configuration and metrics
 
-$$\text{maxvio} = \max_e \left( \frac{T_e}{\bar{T}} \right) - 1$$
+| Parameter | Value |
+| :---: | :---: |
+| Device | Zhenwu M890 |
+| EP ranks | 8, 16, 32, 64 |
+| Configured communication SMs | 39 (`--num-sms 39`) |
+| Tokens per rank (`S`) | 8192 |
+| Hidden size (`H`) | 3584 |
+| Expert FFN intermediate size (`H'`) | 3072 |
+| Routed experts (`E`) | 896 |
+| Top-k (`K`) | 16 |
+| Target MaxVio | 0.2, 1, 2, 5, 10, 20 |
 
-where $T_e$ is the number of tokens routed to expert $e$, and $\bar{T}$ is the expected tokens per expert under perfect balance (maxvio = 0 means perfectly balanced).
+Router imbalance is defined as:
 
-**Communication vs DeepEP v2** ([benchmarks/bench_vs_deepep.py](benchmarks/bench_vs_deepep.py)):
+$$\text{MaxVio} = \max_e \left( \frac{T_e}{\bar{T}} \right) - 1$$
 
-<img src="figure/comm_vs_deepep.png" alt="MoonEP vs DeepEP v2 communication" width="800">
+where $T_e$ is the number of tokens routed to expert $e$, and $\bar{T}$ is the expected number under perfect balance. MaxVio = 0 means perfectly balanced routing. Table columns refer to **target** MaxVio; the realized value can differ slightly because routing is sampled.
 
-- **Zero copy makes raw communication faster**: tokens are written directly to their final expert-grouped positions on remote ranks — no permute in, no permute out — and views of the communication buffer are handed straight to the computation, eliminating the comm-buffer → user-buffer copy that dominates the epilogue. MoonEP's comm time is consistently below DeepEP v2 at every imbalance level.
-- **Perfect balance makes it immune to imbalance**: MoonEP's comm time stays almost flat as maxvio grows, while DeepEP v2 — whose latency is set by the hottest rank — degrades steadily.
-- **The comparison counts MoonEP's extra kernels**: MoonEP adds planning and weight-prefetch kernels that DeepEP does not need, and they are already stacked in the bars above. Even with the whole critical path included, total dispatch time is on par with DeepEP v2's dispatch alone and pulls ahead under imbalance, while combine is significantly faster at every level.
+- **Planning** is reported in **us**; every other metric is reported in **GB/s**, using the report's bandwidth fields directly. Forward (`fwd`) and backward (`bwd`) measurements are kept separate.
+- **Dispatch/combine** bandwidth uses deduplicated logical token payload bytes, not hardware-measured link traffic. Combine excludes its separately timed prologue.
+- **Dispatch epilogue / combine prologue** bandwidth uses the benchmark's total HBM read/write byte model, not measured physical traffic. These kernels default to all device SMs unless `MOONEP_NUM_SMS_DEDUP` is set.
+- **Weight prefetch / gradient reduction** bandwidth uses logical expert-weight or gradient bytes based on the maximum owner's expert-slot count. Prefetch and gradient reduction include collective completion; ltOki prefetch uses a single block, while the bulk backend uses the configured SM count.
+- The 39-SM setting is a configuration value, not a guarantee that every kernel occupies 39 SMs. Each data point is one benchmark run's cross-rank mean, without repeated-run confidence intervals. Since `S` stays fixed per rank, global token count and deduplication ratio change with EP size; these are not fixed-traffic scaling measurements.
 
-**End-to-end training**:
+### Planning (us)
 
-<img src="figure/e2e_vs_deepep.png" alt="MoonEP vs DeepEP e2e training" width="800">
+| EP | MaxVio 0.2 | MaxVio 1 | MaxVio 2 | MaxVio 5 | MaxVio 10 | MaxVio 20 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 8 | 69.70 | 69.70 | 69.94 | 69.56 | 69.27 | 69.53 |
+| 16 | 71.97 | 71.64 | 72.22 | 71.66 | 72.36 | 72.43 |
+| 32 | 77.79 | 119.90 | 104.20 | 78.07 | 77.89 | 77.79 |
+| 64 | 137.60 | 116.00 | 99.57 | 99.71 | 99.30 | 99.93 |
 
-- **DeepEP degrades with imbalance**: the hottest ranks receive more tokens, so iteration time climbs steadily as maxvio grows; meanwhile the ever-changing activation shapes fragment GPU memory, until training OOMs at high imbalance.
-- **MoonEP is unaffected**: every rank always computes exactly `S × K` tokens per layer, so iteration time stays flat at every imbalance level; fully static memory shapes mean no fragmentation, and training never OOMs.
+### Dispatch (GB/s)
+
+| EP | Direction | MaxVio 0.2 | MaxVio 1 | MaxVio 2 | MaxVio 5 | MaxVio 10 | MaxVio 20 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 8 | fwd / bwd | 316 / 332 | 315 / 331 | 316 / 333 | 312 / 333 | 316 / 334 | 318 / 330 |
+| 16 | fwd / bwd | 306 / 315 | 306 / 315 | 305 / 315 | 306 / 314 | 306 / 314 | 294 / 303 |
+| 32 | fwd / bwd | 298 / 305 | 294 / 305 | 297 / 304 | 298 / 301 | 290 / 299 | 262 / 263 |
+| 64 | fwd / bwd | 294 / 300 | 293 / 296 | 293 / 299 | 290 / 294 | 285 / 283 | 269 / 269 |
+
+### Combine (GB/s)
+
+| EP | Direction | MaxVio 0.2 | MaxVio 1 | MaxVio 2 | MaxVio 5 | MaxVio 10 | MaxVio 20 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 8 | fwd / bwd | 339 / 336 | 339 / 336 | 338 / 336 | 340 / 337 | 339 / 335 | 340 / 336 |
+| 16 | fwd / bwd | 312 / 312 | 315 / 313 | 308 / 312 | 313 / 310 | 311 / 307 | 286 / 279 |
+| 32 | fwd / bwd | 295 / 295 | 296 / 295 | 295 / 294 | 295 / 293 | 283 / 280 | 228 / 230 |
+| 64 | fwd / bwd | 290 / 289 | 290 / 289 | 290 / 289 | 290 / 289 | 290 / 288 | 289 / 287 |
+
+### Dispatch epilogue / combine prologue (GB/s)
+
+| EP | Kernel | MaxVio 0.2 | MaxVio 1 | MaxVio 2 | MaxVio 5 | MaxVio 10 | MaxVio 20 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 8 | Epilogue fwd / bwd | 2258 / 2254 | 2257 / 2251 | 2256 / 2262 | 2255 / 2264 | 2258 / 2258 | 2247 / 2241 |
+| 8 | Prologue fwd / bwd | 2401 / 2401 | 2395 / 2399 | 2399 / 2399 | 2397 / 2394 | 2395 / 2395 | 2399 / 2398 |
+| 16 | Epilogue fwd / bwd | 2261 / 2266 | 2263 / 2265 | 2271 / 2274 | 2263 / 2264 | 2271 / 2271 | 2269 / 2271 |
+| 16 | Prologue fwd / bwd | 2366 / 2367 | 2363 / 2363 | 2366 / 2365 | 2362 / 2364 | 2364 / 2362 | 2358 / 2357 |
+| 32 | Epilogue fwd / bwd | 2268 / 2267 | 2271 / 2267 | 2269 / 2269 | 2277 / 2274 | 2276 / 2277 | 2279 / 2275 |
+| 32 | Prologue fwd / bwd | 2312 / 2313 | 2310 / 2310 | 2308 / 2308 | 2309 / 2311 | 2307 / 2303 | 2301 / 2300 |
+| 64 | Epilogue fwd / bwd | 2214 / 2223 | 2225 / 2221 | 2226 / 2224 | 2202 / 2222 | 2218 / 2220 | 2205 / 2208 |
+| 64 | Prologue fwd / bwd | 2242 / 2238 | 2241 / 2238 | 2240 / 2237 | 2235 / 2237 | 2230 / 2234 | 2218 / 2214 |
+
+### Weight prefetch / gradient reduction (GB/s)
+
+| EP | Kernel | MaxVio 0.2 | MaxVio 1 | MaxVio 2 | MaxVio 5 | MaxVio 10 | MaxVio 20 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 8 | Prefetch | 355 | 353 | 361 | 351 | 359 | 362 |
+| 8 | Grad reduce | 325 | 300 | 341 | 300 | 337 | 322 |
+| 16 | Prefetch | 361 | 361 | 357 | 360 | 363 | 363 |
+| 16 | Grad reduce | 340 | 329 | 293 | 316 | 322 | 324 |
+| 32 | Prefetch | 361 | 365 | 359 | 365 | 366 | 361 |
+| 32 | Grad reduce | 315 | 343 | 317 | 342 | 328 | 315 |
+| 64 | Prefetch | 352 | 367 | 365 | 369 | 367 | 367 |
+| 64 | Grad reduce | 317 | 327 | 322 | 346 | 324 | 327 |
 
 ## Supported Devices
 
-- NVIDIA GPU
-- Zhenwu PPU (under review, coming soon)
+- Zhenwu 810E / M890
 
 ## Usage
 
@@ -65,7 +133,7 @@ Training mirrors the compact weight layout in fp32:
 
 - **Local grad `[epn, H, H']`**: this rank's parameter grads.
 - **Compute grad view `[2*epn, H, H']`**: the local grad followed by this rank's reduce-buffer slice. The tail contains temporary prefetch-slot grads and stays separate from the framework's own parameter-grad reduction.
-- **Reduce buffer**: every rank maps all `R` reduce buffers as one `[R, epn, H, H']` view. `reduce_grad` lets each rank read the slots holding its own experts' grads from every rank's reduce buffer (remote reads over NVLink), accumulate them into its local parameter grad, then zero its own consumed slots for the next microbatch.
+- **Reduce buffer**: every rank maps all `R` reduce buffers as one `[R, epn, H, H']` view. `reduce_grad` lets each rank read the slots holding its own experts' grads from every rank's reduce buffer (remote reads over ICNLink), accumulate them into its local parameter grad, then zero its own consumed slots for the next microbatch.
 
 ### API walkthrough
 
@@ -77,7 +145,7 @@ buffer = Buffer(S=4096, H=7168, K=8, E=256, num_ep_ranks=8,
 ```
 
 - `num_sms=None` defaults to 32. The current implementation derives `epn = E // num_ep_ranks` internally.
-- `dispatch` / `combine` / `prefetch_weight` / `reduce_grad` all accept `async_finish=True` to run on the comm stream and return a CUDA event.
+- `dispatch` / `combine` / `prefetch_tensors` / `prefetch_weight` / `reduce_grad` all accept `async_finish=True` to run on the comm stream and return a CUDA event.
 - `combine` defaults to `inter_rank_sync=True`, which runs an explicit rank sync before staging. Pass `inter_rank_sync=False` to skip this pre-staging sync; the combine kernel still performs its own entry cross-rank barrier.
 
 #### dispatch fwd
@@ -94,6 +162,18 @@ hidden_nvsh, route_weights_nvs, cu_seqlens, plan = buffer.dispatch(
 # cu_seqlens:        [2*epn] int32 — padded token end offset per VM group row
 # plan:              MoonEPCommPlan — save it for prefetch/combine and both backward passes
 
+# One fused launch accepts 1–6 source/pool pairs, including mixed weight and
+# scale dtypes. The framework still owns physical padding and the contiguous
+# [2*epn, ...] compute aliases described above.
+buffer.prefetch_tensors(
+    plan,
+    local_tensors=(local_gate_up_weight, local_down_weight,
+                   local_gate_up_scale, local_down_scale),
+    prefetch_buffers=(gate_up_prefetch_pool, down_prefetch_pool,
+                      gate_up_scale_pool, down_scale_pool),
+)
+
+# The three-weight / optional three-scale API remains available.
 buffer.prefetch_weight(
     plan=plan,
     local_gate_weight=local_gate_weight,        # [epn, H, H'] bf16
@@ -157,12 +237,13 @@ grad_expert_output_nvsh, _, _, _ = buffer.dispatch(
 
 #### zero_copy
 
-By default `dispatch` returns fresh tensors and `combine` first copies its inputs into the NVL shard. With `zero_copy=True` on both sides, `dispatch` returns views of the communication buffer and the expert FFN reads/writes them in place — no boundary copy at all:
+By default `dispatch` returns fresh tensors and `combine` first copies its inputs into the NVL shard. Hidden states and route weights have independent zero-copy controls; enable both only when both outputs can be consumed before the next communication call:
 
 ```python
 hidden_nvsh, route_weights_nvs, cu_seqlens, plan = buffer.dispatch(
     hidden_sh, route_weights_sk, topk_experts_sk, tokens_per_expert,
     zero_copy=True,
+    router_weights_zero_copy=True,
 )
 # hidden_nvsh / route_weights_nvs are views of the NVL buffer;
 # the expert FFN must write its output in place on hidden_nvsh
@@ -170,29 +251,43 @@ output_sh, gathered_route_weights_sk, _ = buffer.combine(
     plan=plan,
     hidden_nvsh=hidden_nvsh,
     route_weights_nvs=route_weights_nvs,
-    zero_copy=True,  # asserts the inputs are exactly the views from dispatch
+    zero_copy=True,
+    router_weights_zero_copy=True,
 )
 ```
 
 - The views alias buffer state that the next `dispatch` / `combine` overwrites — do not hold them across communication calls (autograd must not save them for backward; that case requires `zero_copy=False`).
 
 ```python
-# explicitly release VMM/NVLink resources held by the Buffer before destroying the process group
+# explicitly release VMM/ICNLink resources held by the Buffer before destroying the process group
 buffer.destroy()
 ```
 
 ## Build & Test
 
 ```bash
-pip install -e .
+python ./setup.py build_ext --inplace
+```
 
-# run tests (requires multiple GPUs + NVLink)
+Only the thin host/pybind layer is built ahead of time. CUDA C++ kernels in
+`csrc/impls` are specialized and compiled by the runtime JIT, with cubins cached
+under `~/.moonep` by default. On PPU hosts the JIT uses `PPU_SDK`/`PPU_PATH` and
+its bundled CUDA toolkit and `hgobjdump`. On SM89 PPU hosts with ltOki support,
+prefetch selects the ltOki specialization
+by default. Set `MOONEP_ENABLE_PREFETCH_LTOKI=0` to force the bulk-store path;
+`=1` opts in explicitly on other supported PPU targets.
+
+```bash
+# run tests (requires multiple GPUs + ICNLink)
 torchrun --nproc_per_node=8 -m pytest tests/test_planning.py
 torchrun --nproc_per_node=8 -m pytest tests/test_dispatch.py
 torchrun --nproc_per_node=8 -m pytest tests/test_combine.py
 torchrun --nproc_per_node=8 -m pytest tests/test_e2e.py
 torchrun --nproc_per_node=8 -m pytest tests/test_grad_reduce.py
 torchrun --nproc_per_node=8 -m pytest tests/test_prefetch.py
+
+# generic prefetch count/native validation does not require GPUs
+CUDA_VISIBLE_DEVICES='' python -m pytest -q tests/test_prefetch.py -k generic_cpu
 ```
 
 ## Acknowledgments
@@ -202,7 +297,6 @@ This library is inspired by the following works:
 - [DeepEP](https://github.com/deepseek-ai/DeepEP)
 - [Echo](https://arxiv.org/abs/2603.07685)
 - [UltraEP](https://github.com/Dots-Infra/UltraEP)
-- AcclEP (Alibaba's EP communication library)
 
 ## Citation
 

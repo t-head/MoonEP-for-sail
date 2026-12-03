@@ -98,11 +98,13 @@ def bench_case(case, args, rank, R):
         f"{case['label']}: H and Hp must be multiples of 128"
     assert len(counts) == epn, f"{case['label']}: counts must have epn={epn} entries"
     assert all(0 <= c < R for c in counts), f"{case['label']}: each count must be in [0, R)"
-    assert pad_dim0_for_alignment([epn, H, Hp], torch.float32) == epn, \
-        f"{case['label']}: fixed-epn VMM chunk must be aligned"
 
-    reduce_full = create_nvl_dist_tensor([epn, H, Hp], torch.float32, rank, R)
-    reduce_buffers = reduce_full.view(R, epn, H, Hp)
+    padded_epn = pad_dim0_for_alignment([epn, H, Hp], torch.float32)
+    reduce_full = create_nvl_dist_tensor([padded_epn, H, Hp], torch.float32, rank, R)
+    reduce_buffers = reduce_full.as_strided(
+        (R, epn, H, Hp),
+        (padded_epn * H * Hp, H * Hp, Hp, 1),
+    )
     experts_to_copy = expert_plan(R, epn, counts, dev)
 
     # grad_reduce needs the cross-rank barrier slots from Buffer.

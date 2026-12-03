@@ -8,87 +8,41 @@ import torch
 import torch.distributed as dist
 
 from moonep._C import (
-    FABRIC_HANDLE_BYTES as _FABRIC_HANDLE_BYTES,
     nvl_dist_alloc,
     nvl_dist_map,
     nvl_fabric_supported,
-    nvl_release_mem_handle,
     get_vmm_granularity,
-    get_multicast_granularity,
-    nvl_multicast_supported,
-    nvl_multicast_create,
-    nvl_multicast_import,
-    nvl_multicast_add_device,
-    nvl_multicast_bind_map,
 )
 
-# How VMM allocations are shared between the ranks of an EP group. "auto" (the
-# default) picks fabric handles when the group spans more than one node and the
-# device supports them, and POSIX fds otherwise; "fabric" / "fd" force one.
-_HANDLE_TYPE_ENV = "MOONEP_MEM_HANDLE_TYPE"
+_USE_FABRIC: bool | None = None
+_NODE_LOCAL_CHECKED = False
 
 
-def _use_fabric_for_group(group: dist.ProcessGroup | None) -> bool:
-    mode = os.environ.get(_HANDLE_TYPE_ENV, "auto").lower()
-    assert mode in ("auto", "fabric", "fd"), (
-        f"{_HANDLE_TYPE_ENV} must be one of auto/fabric/fd, got {mode!r}"
-    )
-    if mode == "fd":
-        return False
+def use_fabric() -> bool:
+    """Whether to publish VMM allocations as fabric handles.
 
-    supported = bool(nvl_fabric_supported())
-    world_size = (dist.get_world_size(group=group)
-                  if dist.is_available() and dist.is_initialized() else 1)
-    if world_size == 1:
-        unsupported = [] if supported else [0]
-    else:
-        local = torch.tensor([supported], dtype=torch.uint8, device="cuda")
-        gathered = torch.empty(world_size, dtype=torch.uint8, device="cuda")
-        dist.all_gather_into_tensor(gathered, local, group=group)
-        unsupported = (gathered == 0).nonzero().flatten().tolist()
+    Fabric handles are the only shareable-handle form that can leave a node: the
+    handle is a fixed-size POD blob, so it travels over the process group like any
+    other payload. A POSIX file descriptor cannot -- SCM_RIGHTS duplicates a kernel
+    object reference, not data -- so the POSIX path only works within one node.
 
-    if mode == "fabric":
-        assert not unsupported, (
-            f"{_HANDLE_TYPE_ENV}=fabric, but fabric memory handles are "
-            f"unsupported on group ranks {unsupported}."
-        )
-        return True
-
-    return not unsupported
-
-
-def _all_gather_shareables(
-    local_handle: torch.Tensor,
-    group: dist.ProcessGroup | None,
-) -> torch.Tensor:
-    """Gather every rank's fabric handle into a uint8[world_size, 64] CPU tensor."""
-    world_size = dist.get_world_size(group=group)
-    gathered = torch.empty(world_size, _FABRIC_HANDLE_BYTES,
-                           dtype=torch.uint8, device="cuda")
-    dist.all_gather_into_tensor(
-        gathered, local_handle.cuda().view(1, _FABRIC_HANDLE_BYTES), group=group)
-    return gathered.cpu()
-
-
-def _broadcast_shareable(
-    local_handle: torch.Tensor | None,
-    owner_rank: int,
-    group: dist.ProcessGroup | None,
-) -> torch.Tensor:
-    """Broadcast one rank's fabric handle to the whole group."""
-    if local_handle is not None:
-        buf = local_handle.cuda()
-    else:
-        buf = torch.empty(_FABRIC_HANDLE_BYTES, dtype=torch.uint8, device="cuda")
-    src = dist.get_global_rank(group, owner_rank) if group is not None \
-        else owner_rank
-    dist.broadcast(buf, src=src, group=group)
-    return buf.cpu()
+    Fabric is therefore preferred when the allocation, export, and import probe
+    succeeds; otherwise we fall back to POSIX fds, which restricts the EP group
+    to a single node. Override with MOONEP_USE_FABRIC=0/1.
+    """
+    global _USE_FABRIC
+    if _USE_FABRIC is None:
+        env = os.environ.get("MOONEP_USE_FABRIC")
+        if env is not None:
+            _USE_FABRIC = env not in ("", "0")
+        else:
+            _USE_FABRIC = nvl_fabric_supported()
+    return _USE_FABRIC
 
 
 def pad_to_granularity(nbytes: int) -> int:
-    """Round up nbytes to VMM granularity."""
-    gran = get_vmm_granularity()
+    """Round up nbytes to VMM granularity for the active handle type."""
+    gran = get_vmm_granularity(use_fabric())
     return ((nbytes + gran - 1) // gran) * gran
 
 
@@ -105,9 +59,34 @@ def pad_dim0_for_alignment(chunk_shape: list[int], dtype: torch.dtype) -> int:
     padded_bytes = pad_to_granularity(nbytes)
     padded_dim0 = padded_bytes // inner_size
     # Ensure exact alignment
-    while padded_dim0 * inner_size % get_vmm_granularity() != 0:
+    while padded_dim0 * inner_size % get_vmm_granularity(use_fabric()) != 0:
         padded_dim0 += 1
     return padded_dim0
+
+
+def _assert_group_is_node_local(group: dist.ProcessGroup | None) -> None:
+    """Fail with a clear message if the POSIX fd path is used across hosts.
+
+    Without this the failure surfaces as a bind error or a 120 s socket timeout
+    inside the fd handshake, which does not point at the actual cause. Fabric
+    handles are the only form that can leave a node, so the fix is always to
+    make ``use_fabric()`` true.
+    """
+    global _NODE_LOCAL_CHECKED
+    if _NODE_LOCAL_CHECKED:
+        return
+    hosts = [None] * dist.get_world_size(group)
+    dist.all_gather_object(hosts, socket.gethostname(), group=group)
+    distinct = sorted(set(hosts))
+    assert len(distinct) == 1, (
+        "MoonEP is exchanging VMM handles as POSIX file descriptors, which "
+        f"cannot cross a host, but this EP group spans {len(distinct)} hosts "
+        f"({', '.join(distinct)}). Fabric handles are required for a "
+        "multi-node group: check that the device reports fabric support and "
+        "that the IMEX service is running on every node, or set "
+        "MOONEP_USE_FABRIC=1 to force the fabric path."
+    )
+    _NODE_LOCAL_CHECKED = True
 
 
 def _exchange_ipc_fds(
@@ -126,7 +105,14 @@ def _exchange_ipc_fds(
     closed by the caller after import. The sender's own fd may be closed as
     soon as this function returns — a trailing barrier guarantees all peers
     have already received their copy.
+
+    Node-local by construction: the rendezvous directory is an ordinary
+    per-host temp dir and SCM_RIGHTS duplicates a kernel object reference, not
+    data. A group spanning hosts must therefore use fabric handles, so refuse
+    early rather than fail deep inside the socket handshake.
     """
+    _assert_group_is_node_local(group)
+
     # Group-rank 0 creates a shared dir; broadcast the path to the group.
     if local_rank == 0:
         dir_path = tempfile.mkdtemp(prefix="moonep_ipc_")
@@ -153,22 +139,15 @@ def _exchange_ipc_fds(
                              os.path.join(dir_path, f"rank_{dst}"))
 
         fds = {}
-        try:
-            while len(fds) < len(sender_ranks):
-                msg, ancdata, _flags, _addr = sock.recvmsg(16, socket.CMSG_SPACE(4))
-                src_rank = struct.unpack("<i", msg[:4])[0]
-                for level, ctype, cdata in ancdata:
-                    if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
-                        fds[src_rank] = struct.unpack("<i", cdata[:4])[0]
-                        break
-                else:
-                    raise RuntimeError("received IPC message without an fd")
-        except Exception:
-            # SCM_RIGHTS fds are plain ints owned by this process; sock.close()
-            # below does not close them, so drop any already received.
-            for fd in fds.values():
-                os.close(fd)
-            raise
+        while len(fds) < len(sender_ranks):
+            msg, ancdata, _flags, _addr = sock.recvmsg(16, socket.CMSG_SPACE(4))
+            src_rank = struct.unpack("<i", msg[:4])[0]
+            for level, ctype, cdata in ancdata:
+                if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
+                    fds[src_rank] = struct.unpack("<i", cdata[:4])[0]
+                    break
+            else:
+                raise RuntimeError("received IPC message without an fd")
     finally:
         sock.close()
         # Everyone has received their fds; safe to tear down the sockets and
@@ -179,39 +158,56 @@ def _exchange_ipc_fds(
     return fds
 
 
+def _all_gather_fabric_words(local_words: list[int], world_size: int,
+                             group: dist.ProcessGroup | None) -> list[int]:
+    """Gather every rank's fabric handle words, flattened rank-major.
+
+    A fabric handle is opaque POD, so an ordinary object all-gather is enough --
+    no fd passing, which is exactly what lets an EP group span nodes.
+    """
+    gathered: list[list[int] | None] = [None] * world_size
+    dist.all_gather_object(gathered, list(local_words), group=group)
+    flat: list[int] = []
+    for r in range(world_size):
+        words = gathered[r]
+        assert words is not None and len(words) == len(local_words), \
+            f"rank {r} returned a malformed fabric handle"
+        flat.extend(words)
+    return flat
+
+
 def _map_nvl_dist_tensor(
     chunk_shape: list[int],
     dtype: torch.dtype,
-    shareable: torch.Tensor,
+    local_fd: int,
+    local_fabric_words: list[int],
     keepalive: torch.Tensor,
     local_rank: int,
     world_size: int,
     group: dist.ProcessGroup | None,
-    use_fabric: bool,
 ) -> torch.Tensor:
-    if use_fabric:
-        shareables = _all_gather_shareables(shareable, group)
+    if use_fabric():
+        all_words = _all_gather_fabric_words(local_fabric_words, world_size, group)
         full_tensor = nvl_dist_map(
             chunk_shape=chunk_shape,
             dtype=dtype,
-            shareables=shareables,
+            fds=[],
+            fabric_words=all_words,
             local_rank=local_rank,
             world_size=world_size,
             use_fabric=True,
         )
     else:
-        local_fd = int(shareable.item())
-        try:
-            fds = _exchange_ipc_fds(local_fd, list(range(world_size)),
-                                    local_rank, world_size, group)
-        finally:
-            os.close(local_fd)
+        fds = _exchange_ipc_fds(local_fd, list(range(world_size)),
+                                local_rank, world_size, group)
+        os.close(local_fd)
         all_fds = [fds[r] for r in range(world_size)]
         try:
             full_tensor = nvl_dist_map(
                 chunk_shape=chunk_shape,
                 dtype=dtype,
-                shareables=torch.tensor(all_fds, dtype=torch.int64),
+                fds=all_fds,
+                fabric_words=[],
                 local_rank=local_rank,
                 world_size=world_size,
                 use_fabric=False,
@@ -236,123 +232,15 @@ def create_nvl_dist_tensor(
     Use pad_dim0_for_alignment() to compute the padded dim0.
 
     `local_rank` and `world_size` must match the given `group` (or the default
-    group when `group is None`). All ranks in the group exchange memory handles.
+    group when `group is None`). All ranks in the group exchange their chunk
+    handles so every rank ends up with one contiguous VA covering all chunks.
     """
-    use_fabric = _use_fabric_for_group(group)
-    keepalive, shareable, owned_handle = nvl_dist_alloc(
-        shape=chunk_shape, dtype=dtype, use_fabric=use_fabric)
-    try:
-        return _map_nvl_dist_tensor(
-            chunk_shape, dtype, shareable, keepalive,
-            local_rank, world_size, group, use_fabric,
-        )
-    finally:
-        nvl_release_mem_handle(owned_handle)
-
-
-def create_nvl_dist_multicast_tensor(
-    chunk_shape: list[int],
-    dtype: torch.dtype,
-    local_rank: int,
-    world_size: int,
-    group: dist.ProcessGroup | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Allocate an NVLink distributed tensor and its multicast view together.
-
-    Returns `(full_tensor, mc_view)`. `full_tensor` is the regular all-rank RW
-    VMM mapping; `mc_view` is a single-chunk multicast VA whose `.data_ptr()` can
-    be used by `multimem.st` to fan out writes to every rank's local chunk.
-
-    The owned allocation handle needed by `cuMulticastBindMem` stays internal to
-    this helper and is released after both mappings have been created.
-    """
-    use_fabric = _use_fabric_for_group(group)
-    keepalive, shareable, owned_handle = nvl_dist_alloc(
-        shape=chunk_shape, dtype=dtype, use_fabric=use_fabric)
-    try:
-        full_tensor = _map_nvl_dist_tensor(
-            chunk_shape, dtype, shareable, keepalive,
-            local_rank, world_size, group, use_fabric,
-        )
-        mc_view = _create_nvl_multicast_view(
-            full_tensor, owned_handle, local_rank, world_size, group,
-            use_fabric,
-        )
-        return full_tensor, mc_view
-    finally:
-        nvl_release_mem_handle(owned_handle)
-
-
-def _create_nvl_multicast_view(
-    meta_buf: torch.Tensor,
-    owned_handle: int,
-    local_rank: int,
-    world_size: int,
-    group: dist.ProcessGroup | None = None,
-    use_fabric: bool = False,
-) -> torch.Tensor:
-    """Overlay a multicast (NVSwitch SHARP) mapping on an existing NVL chunk.
-
-    Binds each rank's own chunk physical memory (the chunk it `cuMemCreate`d
-    inside `meta_buf`) to a single multicast object, then maps a multicast VA.
-    A `multimem.st` to the returned VA fan-outs the hardware-replicated write to
-    every rank's local chunk at the same offset.
-
-    Registration is one-shot and persistent — the caller keeps the returned
-    tensor alive (same lifetime as `meta_buf`). No extra device memory is used
-    beyond an additional virtual address mapping over the existing chunk.
-
-    The returned tensor's `.data_ptr()` is the multimem address, laid out as a
-    single chunk (write `mc[off]` hits every rank's chunk `[off]`).
-    """
-    assert nvl_multicast_supported(), "Multicast not supported on this device"
-    chunk_elems = meta_buf.numel() // world_size
-    size_bytes = chunk_elems * meta_buf.element_size()
-    is_root = local_rank == 0
-
-    # Root creates the multicast object and shares it with all ranks.
-    if is_root:
-        mc_handle, mc_shareable = nvl_multicast_create(
-            size_bytes, world_size, use_fabric=use_fabric)
-    else:
-        mc_handle, mc_shareable = 0, None
-
-    try:
-        if use_fabric:
-            root_handle = _broadcast_shareable(mc_shareable, 0, group)
-            if not is_root:
-                mc_handle = nvl_multicast_import(root_handle, use_fabric=True)
-        else:
-            local_fd = int(mc_shareable.item()) if is_root else None
-            try:
-                fds = _exchange_ipc_fds(local_fd, [0], local_rank, world_size,
-                                        group)
-            finally:
-                if is_root:
-                    os.close(local_fd)
-            root_fd = fds[0]
-            try:
-                if not is_root:
-                    mc_handle = nvl_multicast_import(
-                        torch.tensor(root_fd, dtype=torch.int64),
-                        use_fabric=False)
-            finally:
-                os.close(root_fd)
-    except Exception:
-        # The multicast object handle is a CUmemGenericAllocationHandle; if the
-        # exchange or import fails there is no owner left to release it.
-        if is_root:
-            nvl_release_mem_handle(mc_handle)
-        raise
-
-    # All ranks add their device before any bind, then barrier.
-    nvl_multicast_add_device(mc_handle)
-    dist.barrier(group=group)
-
-    mc_view = nvl_multicast_bind_map(
-        mc_handle, owned_handle, size_bytes, world_size)
-    dist.barrier(group=group)
-    return mc_view
+    keepalive, local_fd, fabric_words = nvl_dist_alloc(
+        shape=chunk_shape, dtype=dtype, use_fabric=use_fabric())
+    return _map_nvl_dist_tensor(
+        chunk_shape, dtype, local_fd, fabric_words, keepalive,
+        local_rank, world_size, group,
+    )
 
 
 def create_nvl_single_owner_tensor(
@@ -360,7 +248,6 @@ def create_nvl_single_owner_tensor(
     dtype: torch.dtype,
     owner_rank: int,
     local_rank: int,
-    group: dist.ProcessGroup | None = None,
 ) -> torch.Tensor:
     """Allocate a VMM tensor on one GPU, visible to all ranks via NVLink.
 
@@ -369,42 +256,40 @@ def create_nvl_single_owner_tensor(
     accesses go over NVLink).  shape must already be padded to VMM granularity
     (use pad_dim0_for_alignment).
     """
-    world_size = dist.get_world_size(group=group)
-    use_fabric = _use_fabric_for_group(group)
-    is_owner = local_rank == owner_rank
+    world_size = dist.get_world_size()
+    keepalive = None
+    local_fd = None
+    fabric_words: list[int] = []
+    if local_rank == owner_rank:
+        keepalive, local_fd, fabric_words = nvl_dist_alloc(
+            shape=shape, dtype=dtype, use_fabric=use_fabric())
 
-    if is_owner:
-        keepalive, shareable, owned_handle = nvl_dist_alloc(
-            shape=shape, dtype=dtype, use_fabric=use_fabric)
-        nvl_release_mem_handle(owned_handle)
-    else:
-        shareable = None
-
-    if use_fabric:
-        owner_handle = _broadcast_shareable(shareable, owner_rank, group)
+    if use_fabric():
+        # Broadcast the owner's handle words to everyone.
+        payload = [list(fabric_words) if local_rank == owner_rank else None]
+        dist.broadcast_object_list(payload, src=owner_rank)
+        owner_words = payload[0]
+        assert owner_words, "owner produced no fabric handle"
         tensor = nvl_dist_map(
             chunk_shape=shape, dtype=dtype,
-            shareables=owner_handle.view(1, _FABRIC_HANDLE_BYTES),
+            fds=[], fabric_words=owner_words,
             local_rank=0, world_size=1, use_fabric=True,
         )
     else:
-        local_fd = int(shareable.item()) if is_owner else None
-        try:
-            fds = _exchange_ipc_fds(local_fd, [owner_rank], local_rank,
-                                    world_size, group)
-        finally:
-            if is_owner:
-                os.close(local_fd)
+        fds = _exchange_ipc_fds(local_fd, [owner_rank], local_rank, world_size,
+                                group=None)
+        if local_fd is not None:
+            os.close(local_fd)
         owner_fd = fds[owner_rank]
         try:
             tensor = nvl_dist_map(
                 chunk_shape=shape, dtype=dtype,
-                shareables=torch.tensor([owner_fd], dtype=torch.int64),
+                fds=[owner_fd], fabric_words=[],
                 local_rank=0, world_size=1, use_fabric=False,
             )
         finally:
             os.close(owner_fd)
 
-    if is_owner:
+    if local_rank == owner_rank:
         tensor._keepalive = keepalive
     return tensor

@@ -7,6 +7,7 @@ Run with:
 import pytest
 import torch
 
+from moonep.inter_rank_sync import launch_inter_rank_sync
 from tests.kernel_test_utils import (
     KernelCase,
     assert_close_all_ranks,
@@ -76,7 +77,20 @@ LARGE_COMBINE_CASES = [
         epn=14,
         H=7168,
         num_sms=32,
-    )
+    ),
+    # Same shape as the dispatch case of the same name: E = 896 experts over 8
+    # ranks, so 112 each. `epn` is per-rank, so E only lands on 896 at R=8 and
+    # the case is pinned there rather than silently measuring a smaller model.
+    KernelCase(
+        "e896_h3584_k16_s8192_8rank",
+        S=8192,
+        K=16,
+        epn=112,
+        H=3584,
+        num_sms=32,
+        min_R=8,
+        max_R=8,
+    ),
 ]
 
 
@@ -142,9 +156,7 @@ def _combine_full(ctx, case, plan, hidden_user, weights_user=None):
 def _expert_ids_from_experts_to_copy(
     ctx, rank, cu_seqlens, experts_to_copy_row
 ):
-    E = int(ctx["E"])
-    R = int(ctx["R"])
-    epn = E // R
+    epn = int(ctx["E"]) // int(ctx["R"])
     expert_ids = torch.full((2 * epn,), -1, dtype=torch.int32, device=cu_seqlens.device)
     prev = 0
     for group_id in range(2 * epn):
@@ -289,6 +301,15 @@ def test_buffer_combine_stages_external_buffers_and_gathers_weights(dist_env):
 
     staged_hidden = hidden_user.clone()
     staged_weights = weights_user.clone()
+    # Zeroing the shard proves the combine below really does stage its external
+    # inputs, but it writes a buffer peers were reading from in the combine
+    # above: combine's cross_rank_barrier is an entry barrier only, so it orders
+    # writes before peer reads, not peer reads before later writes. Every
+    # library-side write to the shard is fenced by a preceding rank sync for
+    # exactly this reason (see _run_dispatch/_run_combine_on_current_stream);
+    # a raw write from test code has to do the same or it races the slowest
+    # rank still reading.
+    launch_inter_rank_sync(ctx)
     ctx["hidden_buf_local"].zero_()
     ctx["weights_buf_local"].zero_()
 

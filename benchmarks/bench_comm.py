@@ -14,6 +14,11 @@ Sweeps:
 E is fixed at 896 total experts; experts-per-rank (epn = E / ep) shrinks as
 the EP group grows.
 
+Use --maxvios 0.2,1,2,5,10,20 to replace the default sigma sweep. For each
+E/K/S/EP configuration, reverse-solve the lognormal sigma so the realized
+MaxVio = mx/mean - 1 approximates the target. When specified, --maxvios
+ignores --unbalance-ratio; sigma solving is excluded from kernel timing.
+
 Reports the MoonEP communication operators:
   - dispatch_fwd: dispatch kernel with route-weight scatter (dedup: only
     representative ``dst >= 0`` rows are transferred).
@@ -58,6 +63,10 @@ zero_copy=False boundary ``tensor.copy_`` calls are plain torch ops, not
 MoonEP kernels, and are not benchmarked here (with zero_copy=True they
 disappear entirely).
 
+Dispatch/combine bandwidth uses the measured deduplicated row count rather than
+the logical S*K copies. Multiply by (ep-1)/ep for per-GPU on-wire traffic because
+the local-rank share does not cross the interconnect.
+
 Set ``MOONEP_NUM_SMS_DEDUP=<n>`` before launching to override the SM count used
 by the local dispatch_epilogue and combine_prologue kernels. By default they
 use all SMs on the current device.
@@ -74,7 +83,7 @@ import traceback
 import torch
 import torch.distributed as dist
 
-from tests.generate_topk_routing import generate_topk_routing
+from tests.generate_topk_routing import generate_topk_routing, solve_sigma_for_maxvio
 
 from moonep import Buffer
 from moonep.buffer import create_nvl_dist_tensor, pad_dim0_for_alignment
@@ -115,19 +124,30 @@ def setup():
 # Benchmark a single config (called only on ranks in the EP subgroup)
 # -------------------------------------------------------------------------
 
-def time_gpu_op(launch_fn, warmup, iters, group, cudagraph=True):
+_TIMING_DETAIL = False
+
+
+def time_gpu_op(launch_fn, warmup, iters, group, cudagraph=True, label=""):
     """Run launch_fn() warmup+iters times; return cross-rank mean per-iter us.
 
     Pure GPU-side timing: no host syncs inside the loop. The kernel's own
     cross-rank barrier serializes successive calls. Each rank in `group`
-    measures its own elapsed time; we all_gather the per-rank means and return
-    the average across the subgroup.
+    measures its own mean; we all_gather those and return the subgroup average.
 
-    cudagraph=True (default): capture `iters` launches and time the replay,
-    removing the per-launch Python overhead (cute JIT orchestration +
-    make_ptr) so the timing reflects the kernels alone. cooperative launch +
-    the cross-rank NVLink barrier are capturable; output tensors are freshly
-    allocated each round and the replay reuses the captured addresses.
+    Each iteration gets its own CUDA event pair, and the first iteration is
+    discarded (as DeepEP's bench() does). Every one of these kernels opens with a
+    cross_rank_barrier, and the preceding dist.barrier() only aligns the *hosts*,
+    so the first iteration additionally absorbs whatever GPU-side rank skew is
+    left over -- charging that one-time cost to the average would understate
+    throughput by an amount that depends on `iters`. Per-iteration events also
+    make the spread visible; pass --timing-detail to print it.
+
+    cudagraph=True (default): capture a single launch and replay it `iters`
+    times, which keeps the per-launch Python overhead (JIT orchestration, arg
+    marshalling) out of the measurement while still allowing one event pair per
+    iteration. Cooperative launch and the cross-rank NVLink barrier are
+    capturable; output tensors are freshly allocated each round and the replay
+    reuses the captured addresses.
     cudagraph=False: eager loop (includes host launch overhead).
     """
     for _ in range(warmup):
@@ -135,25 +155,34 @@ def time_gpu_op(launch_fn, warmup, iters, group, cudagraph=True):
     torch.cuda.synchronize()
     dist.barrier(group=group)
 
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+
     if cudagraph:
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            for _ in range(iters):
-                launch_fn()
+            launch_fn()
         torch.cuda.synchronize()
         dist.barrier(group=group)
-        start.record()
-        g.replay()
-        end.record()
+        for i in range(iters):
+            starts[i].record()
+            g.replay()
+            ends[i].record()
     else:
-        start.record()
-        for _ in range(iters):
+        for i in range(iters):
+            starts[i].record()
             launch_fn()
-        end.record()
-    end.synchronize()
-    local_us = start.elapsed_time(end) / iters * 1e3  # ms -> us
+            ends[i].record()
+    torch.cuda.synchronize()
+
+    per_iter = [s.elapsed_time(e) * 1e3 for s, e in zip(starts, ends)]
+    timed = per_iter[1:] if len(per_iter) > 1 else per_iter
+    local_us = sum(timed) / len(timed)
+
+    if _TIMING_DETAIL and label and dist.get_rank(group=group) == 0:
+        print(f"    [{label:<22}] first={per_iter[0]:9.2f}  "
+              f"mean={local_us:9.2f}  min={min(timed):9.2f}  max={max(timed):9.2f}"
+              f"  first/mean={per_iter[0] / local_us:5.2f}x", flush=True)
 
     world_size = dist.get_world_size(group=group)
     dev = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -198,7 +227,10 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
     def _plan_call():
         launch_planning(ctx, topk_flat, tpe, cu_seqlens, plan)
 
-    planning_us = time_gpu_op(_plan_call, warmup, iters, group, cudagraph=cudagraph)
+    planning_us = time_gpu_op(
+        _plan_call, warmup, iters, group,
+        cudagraph=cudagraph, label="planning",
+    )
 
     # Capture deduped `dst` plus src_info. The first forward dispatch below
     # materializes the plan-owned dedup structures (dup_groups / dup_loffs /
@@ -219,7 +251,8 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
         launch_dispatch(ctx, hidden, weights, plan, build_dedup_map=True)
 
     dispatch_fwd_us = time_gpu_op(
-        _dispatch_fwd_call, warmup, iters, group, cudagraph=cudagraph
+        _dispatch_fwd_call, warmup, iters, group,
+        cudagraph=cudagraph, label="dispatch_fwd",
     )
 
     # ---- epilogue_fwd: in-place duplicate expansion on the NVL shard
@@ -232,7 +265,8 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
         launch_dispatch_epilogue(ctx, plan)
 
     epilogue_fwd_us = time_gpu_op(
-        _epilogue_fwd_call, warmup, iters, group, cudagraph=cudagraph
+        _epilogue_fwd_call, warmup, iters, group,
+        cudagraph=cudagraph, label="epilogue_fwd",
     )
 
     # ---- dispatch_bwd: hidden-only dispatch with the saved plan.
@@ -242,7 +276,8 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
         launch_dispatch(ctx, grad_output, None, plan, build_dedup_map=False)
 
     dispatch_bwd_us = time_gpu_op(
-        _dispatch_bwd_call, warmup, iters, group, cudagraph=cudagraph
+        _dispatch_bwd_call, warmup, iters, group,
+        cudagraph=cudagraph, label="dispatch_bwd",
     )
 
     # ---- epilogue_bwd: same in-place expansion timed after dispatch_bwd
@@ -251,7 +286,8 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
         launch_dispatch_epilogue(ctx, plan)
 
     epilogue_bwd_us = time_gpu_op(
-        _epilogue_bwd_call, warmup, iters, group, cudagraph=cudagraph
+        _epilogue_bwd_call, warmup, iters, group,
+        cudagraph=cudagraph, label="epilogue_bwd",
     )
 
     # ---- Combine-side paths. The combine input is staged into the NVL
@@ -271,7 +307,8 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
         launch_combine_prologue(ctx, plan)
 
     combine_prologue_fwd_us = time_gpu_op(
-        _combine_prologue_fwd_call, warmup, iters, group, cudagraph=cudagraph
+        _combine_prologue_fwd_call, warmup, iters, group,
+        cudagraph=cudagraph, label="combine_prologue_fwd",
     )
 
     # ---- combine_fwd: forward combine gathers/sums K rows back to [S, H].
@@ -279,7 +316,8 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
         launch_combine(ctx, output, dst)
 
     combine_fwd_us = time_gpu_op(
-        _combine_fwd_call, warmup, iters, group, cudagraph=cudagraph
+        _combine_fwd_call, warmup, iters, group,
+        cudagraph=cudagraph, label="combine_fwd",
     )
 
     # ---- combine_prologue_bwd: same kernel on the backward staging state.
@@ -287,7 +325,8 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
         launch_combine_prologue(ctx, plan)
 
     combine_prologue_bwd_us = time_gpu_op(
-        _combine_prologue_bwd_call, warmup, iters, group, cudagraph=cudagraph
+        _combine_prologue_bwd_call, warmup, iters, group,
+        cudagraph=cudagraph, label="combine_prologue_bwd",
     )
 
     # ---- combine_bwd: combine kernel with droute_weights_sk gather.
@@ -295,7 +334,8 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
         launch_combine(ctx, output, dst, output_sk=droute_weights_sk)
 
     combine_bwd_us = time_gpu_op(
-        _combine_bwd_call, warmup, iters, group, cudagraph=cudagraph
+        _combine_bwd_call, warmup, iters, group,
+        cudagraph=cudagraph, label="combine_bwd",
     )
 
     # ---- prefetch / grad_reduce: remote expert weight movement driven by the
@@ -313,26 +353,33 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
     else:
         max_send = 0
 
-    assert pad_dim0_for_alignment([epn, H, Hp], torch.bfloat16) == epn
     weights_local = tuple(
         torch.randn(epn, H, Hp, dtype=torch.bfloat16, device=dev)
         for _ in range(3)
     )
+    weight_padded_epn = pad_dim0_for_alignment([epn, H, Hp], torch.bfloat16)
     prefetch_full = tuple(
         create_nvl_dist_tensor(
-            [epn, H, Hp], torch.bfloat16, group_rank, R, group=group,
+            [weight_padded_epn, H, Hp], torch.bfloat16, group_rank, R, group=group,
         )
         for _ in range(3)
     )
     prefetch_buffers = tuple(
-        tensor.view(R, epn, H, Hp) for tensor in prefetch_full
+        tensor.as_strided(
+            (R, epn, H, Hp),
+            (weight_padded_epn * H * Hp, H * Hp, Hp, 1),
+        )
+        for tensor in prefetch_full
     )
 
-    assert pad_dim0_for_alignment([epn, H, Hp], torch.float32) == epn
+    grad_padded_epn = pad_dim0_for_alignment([epn, H, Hp], torch.float32)
     grads_local = torch.zeros(epn, H, Hp, dtype=torch.float32, device=dev)
     reduce_full = create_nvl_dist_tensor(
-        [epn, H, Hp], torch.float32, group_rank, R, group=group)
-    reduce_buffers = reduce_full.view(R, epn, H, Hp)
+        [grad_padded_epn, H, Hp], torch.float32, group_rank, R, group=group)
+    reduce_buffers = reduce_full.as_strided(
+        (R, epn, H, Hp),
+        (grad_padded_epn * H * Hp, H * Hp, Hp, 1),
+    )
     local_reduce_slots = torch.randn_like(reduce_buffers[group_rank])
     reduce_buffers[group_rank].copy_(local_reduce_slots)
     torch.cuda.synchronize()
@@ -351,7 +398,10 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
             grid_sync_bar=ctx['grid_sync_bar'],
         )
 
-    prefetch_us = time_gpu_op(_prefetch_call, warmup, iters, group, cudagraph=cudagraph)
+    prefetch_us = time_gpu_op(
+        _prefetch_call, warmup, iters, group,
+        cudagraph=cudagraph, label="prefetch",
+    )
 
     def _grad_reduce_call():
         launch_grad_reduce(
@@ -363,13 +413,13 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
             grid_sync_bar=ctx['grid_sync_bar'],
         )
 
-    grad_reduce_us = time_gpu_op(_grad_reduce_call, warmup, iters, group, cudagraph=cudagraph)
+    grad_reduce_us = time_gpu_op(
+        _grad_reduce_call, warmup, iters, group,
+        cudagraph=cudagraph, label="grad_reduce",
+    )
 
-    # Byte accounting follows the timed operator work above.
-    dispatch_fwd_bytes = S * K * H * 2
-    dispatch_bwd_bytes = S * K * H * 2
-    combine_fwd_bytes = S * K * H * 2
-    combine_bwd_bytes = S * K * H * 2
+    # Byte accounting follows the timed operator work above. dispatch/combine
+    # byte counts are computed below, once dedup_ratio is known.
 
     # Local-op bandwidth accounting (route weights ignored: [NvS] fp32 is
     # negligible next to [NvS, H] bf16).
@@ -396,6 +446,12 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
     dedup_ratio = stats_mean[0].item()
     mean_groups = stats_mean[1].item()
     mean_dups = stats_mean[2].item()
+
+    dispatch_moved_bytes = S * K * H * 2 * (1.0 - dedup_ratio)
+    dispatch_fwd_bytes = dispatch_moved_bytes
+    dispatch_bwd_bytes = dispatch_moved_bytes
+    combine_fwd_bytes = dispatch_moved_bytes
+    combine_bwd_bytes = dispatch_moved_bytes
 
     # epilogue: read each group's primary once, write every duplicate slot.
     epilogue_total_bytes = (mean_groups + mean_dups) * H * 2
@@ -464,7 +520,7 @@ def cleanup_ctx():
 EP_SIZES = [4, 8, 16, 32, 64]
 
 
-def build_configs():
+def build_configs(maxvios=None):
     HIDDENS = [3584, 7168]
     TOPKS = [8, 16]
     SEQLENS = [8192]
@@ -482,23 +538,84 @@ def build_configs():
         for H in HIDDENS:
             for K in TOPKS:
                 for S in SEQLENS:
-                    for ratio in RATIOS:
+                    for ratio in RATIOS if maxvios is None else maxvios:
                         if K > E:
                             continue
-                        configs.append(dict(
+                        config = dict(
                             ep=ep, H=H, K=K, S=S, E=E,
-                            unbalance_ratio=ratio,
-                        ))
+                            unbalance_ratio=ratio if maxvios is None else None,
+                        )
+                        if maxvios is not None:
+                            config['target_maxvio'] = ratio
+                        configs.append(config)
     return configs
 
 
-def main():
+def select_configs(args):
+    """Keep legacy filters/expert overrides; replace sigma sweep in MaxVio mode."""
+    configs = [c for c in build_configs(args.maxvios) if (
+        (args.ep is None or c['ep'] == args.ep)
+        and (args.hidden is None or c['H'] == args.hidden)
+        and (args.topk is None or c['K'] == args.topk)
+        and (args.maxvios is not None or args.unbalance_ratio is None
+             or c['unbalance_ratio'] == args.unbalance_ratio)
+    )]
+    if args.experts is not None:
+        for c in configs:
+            c['E'] = args.experts
+        configs = [c for c in configs if c['K'] <= c['E']]
+    return configs
+
+
+def _parse_maxvios(value):
+    try:
+        targets = [float(part) for part in value.split(',')]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "--maxvios requires a comma-separated list of finite non-negative values"
+        ) from exc
+    if not all(math.isfinite(target) and target >= 0 for target in targets):
+        raise argparse.ArgumentTypeError(
+            "--maxvios requires a comma-separated list of finite non-negative values"
+        )
+    return targets
+
+
+def _resolve_maxvio_sigma(cfg, world_rank, dev, cache):
+    """Solve on rank 0; broadcast results/errors to all world ranks, including
+    ranks outside the current EP subgroup.
+    """
+    key = (cfg['S'], cfg['K'], cfg['E'], cfg['ep'], cfg['target_maxvio'])
+    payload = [None, None, None]
+    if world_rank == 0:
+        try:
+            if cfg['E'] <= 0 or cfg['E'] % cfg['ep'] != 0:
+                raise ValueError("Total experts must be positive and divisible by EP")
+            if key not in cache:
+                cache[key] = solve_sigma_for_maxvio(
+                    cfg['target_maxvio'], cfg['S'], cfg['K'], cfg['E'], cfg['ep'], dev
+                )
+            payload[:2] = cache[key]
+        except Exception as exc:
+            payload[2] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(payload, src=0)
+    if payload[2] is not None:
+        raise RuntimeError(f"MaxVio sigma solving failed: {payload[2]}")
+    cfg['unbalance_ratio'] = payload[0]
+    return payload[1]
+
+
+def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=None,
                     help="Output CSV path (rank 0 only). Defaults to stdout-only.")
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--num-sms", type=int, default=32)
+    ap.add_argument("--timing-detail", action="store_true",
+                    help="Print per-operator first/mean/min/max iteration times, "
+                         "which shows how much one-time cross-rank skew the first "
+                         "iteration absorbs.")
     # Expert weight inner dim H' for compact [epn, H, Hp] proxy tensors.
     ap.add_argument("--hp", type=int, default=3072,
                     help="Expert weight inner dim H' (multiple of 128).")
@@ -512,13 +629,27 @@ def main():
     ap.add_argument("--ep", type=int, default=None)
     ap.add_argument("--hidden", type=int, default=None)
     ap.add_argument("--topk", type=int, default=None)
-    ap.add_argument("--unbalance-ratio", type=float, default=None)
+    ap.add_argument("--unbalance-ratio", type=float, default=None,
+                    help="Filter the default sweep by lognormal sigma (0.1/1/5). "
+                         "Ignored when --maxvios is specified.")
+    ap.add_argument("--maxvios", type=_parse_maxvios, default=None,
+                    help="Comma-separated target MaxVio values (mx/mean - 1), "
+                         "e.g. 0.2,1,2,5,10,20; reverse-solve sigma per config. "
+                         "Overrides --unbalance-ratio; if omitted, keep the "
+                         "existing sigma sweep/filter behavior.")
     # Override total expert count E on the selected config(s). Useful for
     # profiling unusual (ep, E) combos that the default ep*14 sweep doesn't
     # produce; the planning CuTe DSL path must have a matching specialization.
     ap.add_argument("--experts", type=int, default=None)
-    args = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def main():
+    args = parse_args()
     assert args.hp % 128 == 0, f"--hp must be a multiple of 128, got {args.hp}"
+
+    global _TIMING_DETAIL
+    _TIMING_DETAIL = args.timing_detail
 
     world_rank, world_size, local_rank = setup()
 
@@ -535,17 +666,9 @@ def main():
         g = dist.new_group(ranks=list(range(ep)))
         ep_groups[ep] = g
 
-    configs = build_configs()
-    configs = [c for c in configs if (
-        (args.ep is None or c['ep'] == args.ep)
-        and (args.hidden is None or c['H'] == args.hidden)
-        and (args.topk is None or c['K'] == args.topk)
-        and (args.unbalance_ratio is None or c['unbalance_ratio'] == args.unbalance_ratio)
-    )]
-    if args.experts is not None:
-        for c in configs:
-            c['E'] = args.experts
-        configs = [c for c in configs if c['K'] <= c['E']]
+    configs = select_configs(args)
+    maxvio_mode = args.maxvios is not None
+    sigma_cache = {}
     if world_rank == 0:
         print(f"Sweeping {len(configs)} configs...", flush=True)
 
@@ -569,6 +692,8 @@ def main():
         "combine_prologue_fwd_total_GBps", "combine_prologue_bwd_total_GBps",
         "prefetch_GBps", "grad_reduce_GBps",
     ]
+    if maxvio_mode:
+        csv_header.extend(["sigma", "target_maxvio", "maxvio"])
     if world_rank == 0 and args.out:
         out_dir = os.path.dirname(args.out)
         if out_dir:
@@ -603,6 +728,10 @@ def main():
         group = ep_groups.get(ep)
         in_group = (world_rank < ep)
 
+        if maxvio_mode:
+            _resolve_maxvio_sigma(
+                cfg, world_rank, torch.device(f"cuda:{local_rank}"), sigma_cache
+            )
         res = None
         if in_group:
             try:
@@ -627,6 +756,13 @@ def main():
 
         if world_rank == 0:
             if res is not None:
+                if maxvio_mode:
+                    actual_maxvio = res['load_max_mean'] - 1.0
+                    target = cfg['target_maxvio']
+                    note = '' if abs(actual_maxvio - target) <= max(0.05 * target, 0.01) \
+                        else '(target not reached; use realized MaxVio)'
+                    print(f"    target MaxVio={target:g} sigma={cfg['unbalance_ratio']:.8f} "
+                          f"actual MaxVio={actual_maxvio:.6f} {note}", flush=True)
                 line = (f"{ep:>3} {cfg['H']:>5} {cfg['K']:>3} {cfg['S']:>5} {cfg['E']:>4} "
                         f"{args.hp:>5} "
                         f"{cfg['unbalance_ratio']:>5.2f} "
@@ -661,7 +797,7 @@ def main():
                         f"{fmt4(res['grad_reduce_GBps']):>8}")
                 print(line, flush=True)
                 if csv_writer:
-                    csv_writer.writerow([
+                    row = [
                         ep, cfg['H'], cfg['K'], cfg['S'], cfg['E'],
                         res['epn'], args.hp,
                         f"{cfg['unbalance_ratio']:.2f}",
@@ -694,7 +830,14 @@ def main():
                         fmt4(res['combine_prologue_bwd_total_GBps']),
                         fmt4(res['prefetch_GBps']),
                         fmt4(res['grad_reduce_GBps']),
-                    ])
+                    ]
+                    if maxvio_mode:
+                        row.extend([
+                            f"{cfg['unbalance_ratio']:.8f}",
+                            cfg['target_maxvio'],
+                            f"{actual_maxvio:.8f}",
+                        ])
+                    csv_writer.writerow(row)
                     csv_file.flush()
             else:
                 line = (f"{ep:>3} {cfg['H']:>5} {cfg['K']:>3} {cfg['S']:>5} {cfg['E']:>4} "
@@ -703,11 +846,13 @@ def main():
                 print(line, flush=True)
                 if csv_writer:
                     row = [
-                        ep, cfg['H'], cfg['K'], cfg['S'], cfg['E'], args.hp,
-                        f"{cfg['unbalance_ratio']:.2f}",
+                        ep, cfg['H'], cfg['K'], cfg['S'], cfg['E'],
+                        cfg['E'] // ep, args.hp, f"{cfg['unbalance_ratio']:.2f}",
                         "", "", "", "", "", "", "", "", "", "", "", "", "", "",
                     ]
                     row.extend([""] * (len(csv_header) - len(row)))
+                    if maxvio_mode:
+                        row[-3:] = [f"{cfg['unbalance_ratio']:.8f}", cfg['target_maxvio'], ""]
                     csv_writer.writerow(row)
                     csv_file.flush()
             results.append((cfg, res))
