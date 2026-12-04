@@ -34,6 +34,10 @@ perfectly balanced across ranks via dynamic redundant experts. This guide descri
 
 5. **Open a pull request**: Describe the change, its limitations, and the validation performed.
 
+### External pull request checkin
+
+Fork pull requests do not run on the repository's self-hosted runners automatically. After reviewing the exact head commit, a maintainer can manually dispatch **MoonEP Checkin** with the PR number and full head SHA. The workflow verifies that the PR is still open at that commit, runs the SAIL build and 890P hardware case, and reports the `checkin` status to the PR head.
+
 ## What We're Looking For
 
 - **Bug fixes**: Reproducible fixes for planning, dispatch, combine, weight prefetch, and gradient reduction.
