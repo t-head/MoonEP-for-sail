@@ -30,7 +30,7 @@ jobs:
       pull_request_number: ${{ steps.source.outputs.pull_request_number }}
     env:
       TEST_SUITES_REVISION: da794df801726b043f8af3e722299a36420a87b0
-      EXPECTED_CSV_SHA256: f117988725a0a1efa8d2ca3692a2db81ad5194ad9a666d3ab8ab56c21d0f9ef5
+      EXPECTED_CSV_SHA256: 0cf6b048b369a00b6e7e2ab047c50fd79fdc0488f314a99635384ea2035c36cf
     steps:
       - name: Resolve maintainer-approved source
         id: source
@@ -105,7 +105,7 @@ jobs:
           python3 -S -B MoonEP/.github/xtest/run_moonep_cases.py \
             --csv MoonEP/.github/xtest/MoonEP_test_suites/csv/perf/perf_890P_SHM_single_node_plan.csv \
             --suite-root MoonEP/.github/xtest/MoonEP_test_suites/v2 \
-            --expected-cases 1 \
+            --expected-cases 2 \
             --expected-csv-sha256 "${EXPECTED_CSV_SHA256}" \
             --moonep-revision "${{ steps.source.outputs.sha }}" \
             --test-suites-revision "${TEST_SUITES_REVISION}" \
@@ -305,7 +305,7 @@ jobs:
             bash /tmp/test-sail.sh
 
   xtest:
-    name: Checkin hardware case (m890p)
+    name: Checkin hardware cases (m890p)
     needs: [prepare, build, test]
     runs-on: k8s-runner-group-cpu-thead
     container:
@@ -318,8 +318,8 @@ jobs:
       IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
       TEST_SUITES_REVISION: ${{ needs.prepare.outputs.test_suites_revision }}
       TEST_CSV: perf_890P_SHM_single_node_plan.csv
-      EXPECTED_CASES: '1'
-      EXPECTED_CSV_SHA256: f117988725a0a1efa8d2ca3692a2db81ad5194ad9a666d3ab8ab56c21d0f9ef5
+      EXPECTED_CASES: '2'
+      EXPECTED_CSV_SHA256: 0cf6b048b369a00b6e7e2ab047c50fd79fdc0488f314a99635384ea2035c36cf
       EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
       BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
       MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
@@ -371,7 +371,7 @@ jobs:
             --wheel-sha256 "${EXPECTED_WHEEL_SHA256}" \
             --validate-only
 
-      - name: Run checkin hardware case
+      - name: Run checkin hardware cases
         id: hardware
         uses: t-head/ci-infra/cluster-run@main
         with:
@@ -508,8 +508,8 @@ jobs:
     env:
       TEST_SUITES_REVISION: ${{ needs.prepare.outputs.test_suites_revision }}
       TEST_CSV: perf_890P_SHM_single_node_plan.csv
-      EXPECTED_CASES: '1'
-      EXPECTED_CSV_SHA256: f117988725a0a1efa8d2ca3692a2db81ad5194ad9a666d3ab8ab56c21d0f9ef5
+      EXPECTED_CASES: '2'
+      EXPECTED_CSV_SHA256: 0cf6b048b369a00b6e7e2ab047c50fd79fdc0488f314a99635384ea2035c36cf
       EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
       BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
       MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
@@ -528,7 +528,7 @@ jobs:
           name: moonep-checkin-m890p-results
           path: output/xtest-results
 
-      - name: Require the selected hardware case to pass
+      - name: Require all selected hardware cases to pass
         run: |
           set -euo pipefail
           python3 -S -B MoonEP/.github/xtest/run_moonep_cases.py \
@@ -569,7 +569,7 @@ jobs:
           print(f"| version | `{env.get('BUILD_VERSION', '')}` |")
           print(f"| build | {env.get('BUILD_RESULT', '')} |")
           print(f"| wheel smoke test | {env.get('TEST_RESULT', '')} |")
-          print(f"| 890P SHM hardware case | {env.get('XTEST_RESULT', '')} |")
+          print(f"| 890P SHM hardware cases | {env.get('XTEST_RESULT', '')} |")
           print(f"| result reconciliation | {env.get('RESULTS_RESULT', '')} |")
           PY
 
@@ -602,5 +602,5 @@ jobs:
               state: success ? "success" : "failure",
               context: "checkin",
               target_url: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
-              description: success ? "SAIL build, wheel smoke and 890P case passed" : "One or more checkin gates failed",
+              description: success ? "SAIL build, wheel smoke and 890P cases passed" : "One or more checkin gates failed",
             });
