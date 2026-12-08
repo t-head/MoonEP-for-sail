@@ -325,7 +325,7 @@ jobs:
       MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
       CARDS_PER_NODE: '8'
       NODE_SELECTOR: board-type=ZW-M890P,nic-type=cx8
-      RESULT_NAS_ROOT: /wl_nas/devops/moonep-checkin-${{ github.run_id }}-${{ github.run_attempt }}/m890p-single-node
+      RESULT_NAS_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/m890p-single-node
     steps:
       - name: Ensure Python is available in the job container
         run: |
@@ -455,7 +455,7 @@ jobs:
             export OMPI_MCA_btl_tcp_if_include="$MPI_INTERFACE"
             export NCCL_SOCKET_IFNAME="$MPI_INTERFACE"
             export PPU_TEST_UPLOAD=false
-            RESULT_ROOT=/mnt/wl_nas/devops/moonep-checkin-${{ github.run_id }}-${{ github.run_attempt }}/m890p-single-node/results
+            RESULT_ROOT=/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/m890p-single-node/results
             mkdir -p "$RESULT_ROOT"
             python3 -S -B MoonEP/.github/xtest/run_moonep_cases.py \
               --csv 'MoonEP/.github/xtest/MoonEP_test_suites/csv/perf/${{ env.TEST_CSV }}' \
