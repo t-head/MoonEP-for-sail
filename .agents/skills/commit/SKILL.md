@@ -95,6 +95,7 @@ git config user.email
 Assign new issues and PRs to their authors when you have permission.
 Use a different assignee only when explicitly instructed.
 If you lack permission, leave the item unassigned and report that a maintainer needs to assign it.
+When creating with the GitHub CLI, pass `--assignee <author-login>` (`@me` when the author is the authenticated user); after creation, read back the assignees and correct omissions within the approved scope.
 
 ## GitHub Issues and Pull Requests
 
