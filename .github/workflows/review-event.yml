@@ -1,0 +1,15 @@
+name: MoonEP review trigger
+run-name: "MoonEP review for PR #${{ github.event.pull_request.number }}"
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - run: python3 -c "print('Review changed; refresh approval requirements.')"
