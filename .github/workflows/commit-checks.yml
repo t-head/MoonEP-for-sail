@@ -1,0 +1,45 @@
+name: Check MoonEP commit messages
+run-name: "MoonEP commit checks for PR #${{ github.event.pull_request.number || inputs.pr_number }}"
+
+on:
+  pull_request_target:
+    branches: [master, 'ppu-release-*']
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: moonep-commit-checks-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  commit-checks:
+    name: Commit Message & DCO
+    if: >-
+      github.repository == 't-head/MoonEP-for-sail' &&
+      ((github.event_name == 'pull_request_target' &&
+        (github.event.action != 'edited' || github.event.changes.base != null)) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check all contribution commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          PYTHONUTF8: '1'
+        run: python3 .github/scripts/commit_message_check.py

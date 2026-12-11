@@ -1,0 +1,96 @@
+name: MoonEP Commit Message Preview
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('MoonEP review for PR #{0}', inputs.pr_number) || github.event.workflow_run.display_title || format('MoonEP review for PR #{0}', github.event.pull_request.number) }}"
+
+on:
+  pull_request_target:
+    types: [synchronize, edited, converted_to_draft, closed]
+  workflow_run:
+    workflows: [Refresh MoonEP review gate]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to prepare its squash message
+        required: true
+        type: number
+
+permissions: {}
+
+jobs:
+  identify:
+    name: Identify PR
+    if: >-
+      github.repository == 't-head/MoonEP-for-sail' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/master') &&
+      (github.event_name != 'pull_request_target' ||
+       github.event.action != 'edited' ||
+       github.event.changes.base != null)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      pr_number: ${{ steps.identify.outputs.pr_number }}
+      mode: ${{ steps.identify.outputs.mode }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Normalize PR and trigger
+        id: identify
+        run: python3 .github/scripts/commit_message_squash.py identify
+
+  generate:
+    name: Generate read-only squash summary
+    needs: identify
+    if: needs.identify.outputs.mode != 'cleanup'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+      copilot-requests: write
+    outputs:
+      preview: ${{ steps.generate.outputs.preview }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Read complete final diff and original commits
+        id: generate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COPILOT_CLI: ${{ runner.temp }}/copilot/bin/copilot
+          PYTHONUTF8: '1'
+        run: python3 .github/scripts/commit_message_squash.py generate
+
+  publish:
+    name: Publish or clean up squash preview
+    needs: [identify, generate]
+    if: >-
+      always() && !cancelled() && needs.identify.result == 'success' &&
+      (needs.identify.outputs.mode == 'cleanup' || needs.generate.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: moonep-squash-preview-${{ needs.identify.outputs.pr_number }}
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Verify snapshot and update preview comment
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW: ${{ needs.generate.outputs.preview }}
+          PYTHONUTF8: '1'
+        run: python3 .github/scripts/commit_message_squash.py publish
