@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "master",
+    "head_sha": "8bb570d72573de712c4b92c9a32aebfd4d49983c",
+    "input_fingerprint": "25ada8579fce5898095006a12f0b97a01959ec698de55cad4a8f6a182e6e065a",
+    "omitted_patches": [],
+    "pr_number": 13,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "cpp-api-runtime-jit"
+      ],
+      "reason": "`moonep/api.py` changes API/runtime validation in `_create_context` (type checks for `num_sms`, device SM upper-bound enforcement, and defaulting to `min(32, max_sms)`), which is C++/Python API surface behavior. `moonep/buffer.py` updates shared-buffer IPC FD lifecycle/error cleanup in `_exchange_ipc_fds`, `_map_nvl_dist_tensor`, and `create_nvl_single_owner_tensor`, which is buffer runtime/resource-safety logic. `tests/test_api_validation.py` is feature-specific coverage for that API validation path, so it stays with the same module."
+    },
+    "run_number": 3
+  },
+  "pending_run_id": 49346228198,
+  "reviewers": {
+    "cpp-api-runtime-jit": 340404662
+  }
+}
