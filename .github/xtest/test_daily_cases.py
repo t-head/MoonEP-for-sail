@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 from pathlib import Path
@@ -5,7 +6,17 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from run_daily_cases import PLANS, command_argv, execute, load_plan, matrix, reconcile
+from run_daily_cases import (
+    PERF_METRICS, PLANS, command_argv, execute, load_plan, matrix, performance_metrics, reconcile,
+)
+
+
+def write_benchmark_csv(path, ep, *values):
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["ep", *PERF_METRICS.values()])
+        for value in values:
+            writer.writerow([ep, *([value] * len(PERF_METRICS))])
 
 
 class DailyCasesTest(unittest.TestCase):
@@ -17,6 +28,7 @@ class DailyCasesTest(unittest.TestCase):
             plan = entry["plan"]
             self.assertEqual(matrix(plan), {"include": [entry]})
             self.assertEqual((entry["cluster_nodes"], entry["cards"]), (nodes, cards))
+            self.assertEqual(entry["rack_policy"], "same" if nodes > 1 else "")
             self.assertEqual(len(load_plan(plan)[0]), count)
             self.assertIn("board-type=OAM-810E" if cards == 16 else "board-type=ZW-M890P", entry["selector"])
 
@@ -35,6 +47,15 @@ class DailyCasesTest(unittest.TestCase):
         self.assertEqual([case["processes_per_node"] for case in cases], [16, 8, 8])
         self.assertEqual(command_argv(cases[-1], 1, 0, "127.0.0.1"), ["python", "tests/run_all_tests.py"])
 
+    def test_performance_csv_rejects_partial_invalid_or_wrong_ep_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "benchmark.csv"
+            for ep, values in [(16, []), (16, [""]), (16, [float("nan")]), (8, [10])]:
+                with self.subTest(ep=ep, values=values):
+                    write_benchmark_csv(path, ep, *values)
+                    with self.assertRaises(ValueError):
+                        performance_metrics(path, 16)
+
     def test_results_require_every_node_and_the_matching_build(self):
         plan = "m890p-nodes2"
         cases, digest = load_plan(plan)
@@ -44,16 +65,26 @@ class DailyCasesTest(unittest.TestCase):
             for directory in ("tests", "benchmarks"):
                 (source / directory).mkdir(parents=True)
             output = Path(tmp) / "results"
+            summary = Path(tmp) / "upload-ready.json"
             env = {"NNODES": "2", "NPROC_PER_NODE": "8", "MASTER_ADDR": "pod0.service"}
             with patch.dict(os.environ, env), patch("run_daily_cases.subprocess.Popen") as launch:
                 launch.return_value.wait.return_value = 0
                 with patch.dict(os.environ, NODE_RANK="0"):
                     self.assertEqual(execute(plan, cases, build, source, output, 1), 0)
+                # A valid global CSV alone cannot publish while worker-1 is missing.
+                write_benchmark_csv(output / "node-0" / "case-1.csv", 16, 10, 20)
                 with self.assertRaises(FileNotFoundError):
-                    reconcile(plan, cases, build, output)
+                    reconcile(plan, cases, build, output, summary)
+                self.assertFalse(summary.exists())
                 with patch.dict(os.environ, NODE_RANK="1"):
                     self.assertEqual(execute(plan, cases, build, source, output, 1), 0)
-                self.assertEqual(reconcile(plan, cases, build, output), 0)
+                # Ignore a worker-local value: the one global CSV already includes all ranks.
+                write_benchmark_csv(output / "node-1" / "case-1.csv", 16, 50)
+                self.assertEqual(reconcile(plan, cases, build, output, summary), 0)
+                stats = json.loads(summary.read_text(encoding="utf-8"))["result_statistics"][0]
+                self.assertEqual(stats["data"], dict.fromkeys(PERF_METRICS, "15.00"))
+                self.assertEqual(stats["runtimeConfig"], {"node_num": 2, "ppu_num": 16})
+                self.assertEqual(stats["log_files"], [f"moonep-{plan}/node-{i}/case-1.log" for i in (0, 1)])
                 with self.assertRaisesRegex(ValueError, "build identity"):
                     reconcile(plan, cases, {**build, "EXPECTED_WHEEL_SHA256": "other"}, output)
                 result_file = output / "node-1" / "result.json"

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # SAIL runtime setup for each worker of the extended hardware matrix.
 set -euo pipefail
+# The CPU runner must be able to read the worker-owned NAS directories.
+umask 022
 source /usr/local/PPU_SDK/envsetup.sh
 export PCCL_HOME="${PCCL_HOME:-/usr/local/pccl}"
 if [ -f "${PPU_HOME}/pccl/envsetup.sh" ]; then
