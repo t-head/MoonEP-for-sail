@@ -1,0 +1,166 @@
+{
+  "lead_maintainers": [
+    {"login": "xiangzhixyc", "id": 341355176},
+    {"login": "lishusen2026", "id": 340101345}
+  ],
+  "modules": {
+    "build-system": {
+      "name": "Build system",
+      "description": "Package build, installation and toolchain entry points: setup.py, install.sh and packaging metadata. JIT compilation internals belong to cpp-api-runtime-jit; CI workflows belong to ci.",
+      "key_files": ["setup.py", "install.sh"],
+      "maintainer": {"login": "xiangzhixyc", "id": 341355176},
+      "reviewers": [
+        {"login": "ctt284373", "id": 340404662},
+        {"login": "OtoriEmu000", "id": 335834228}
+      ]
+    },
+    "cpp-api-runtime-jit": {
+      "name": "C++ API / Buffer Runtime / JIT",
+      "description": "Public C++/Python API surface, buffer and shared-buffer runtime, inter-rank synchronization primitives, JIT compilation/cache/launch runtime and common headers. Communication phase kernels belong to their phase modules.",
+      "key_files": [
+        "csrc/bindings.cu",
+        "csrc/common/",
+        "csrc/jit/",
+        "csrc/nvl_shared_buffer.cuh",
+        "csrc/impls/inter_rank_sync.cuh",
+        "csrc/kernels/inter_rank_sync.hpp",
+        "moonep/__init__.py",
+        "moonep/_cxx_backend.py",
+        "moonep/api.py",
+        "moonep/buffer.py",
+        "moonep/constants.py",
+        "moonep/inter_rank_sync.py"
+      ],
+      "maintainer": {"login": "xiangzhixyc", "id": 341355176},
+      "reviewers": [
+        {"login": "ctt284373", "id": 340404662},
+        {"login": "OtoriEmu000", "id": 335834228}
+      ]
+    },
+    "cpp-planning": {
+      "name": "C++ Planning",
+      "description": "Top-k routing, rank/queue planning and dispatch strategy: planning kernels, planning reference inputs and strategy selection. Execution of the planned dispatch belongs to cpp-dispatch.",
+      "key_files": [
+        "csrc/impls/planning.cuh",
+        "csrc/impls/planning_common.cuh",
+        "csrc/kernels/planning.hpp",
+        "csrc/dispatch_strategy.cc",
+        "csrc/dispatch_strategy.hpp",
+        "moonep/planning.py",
+        "tests/test_planning.py"
+      ],
+      "maintainer": {"login": "xiangzhixyc", "id": 341355176},
+      "reviewers": [
+        {"login": "ctt284373", "id": 340404662},
+        {"login": "OtoriEmu000", "id": 335834228}
+      ]
+    },
+    "cpp-dispatch": {
+      "name": "C++ Dispatch / Epilogue",
+      "description": "Dispatch send path and its epilogue: token layout, send scheduling, epilogue completion and the Python dispatch wrappers. Planning inputs belong to cpp-planning; combine receive behavior belongs to cpp-combine.",
+      "key_files": [
+        "csrc/impls/dispatch.cuh",
+        "csrc/impls/dispatch_epilogue.cuh",
+        "csrc/kernels/dispatch.hpp",
+        "moonep/dispatch.py",
+        "moonep/dispatch_epilogue.py",
+        "tests/test_dispatch.py"
+      ],
+      "maintainer": {"login": "xiangzhixyc", "id": 341355176},
+      "reviewers": [
+        {"login": "ctt284373", "id": 340404662},
+        {"login": "OtoriEmu000", "id": 335834228}
+      ]
+    },
+    "cpp-combine": {
+      "name": "C++ Combine / Prologue",
+      "description": "Combine receive/reduce path and its prologue: token-balanced receive, reduction and prologue setup plus the Python combine wrappers. Grad-reduce kernels belong to cpp-prefetch-grad-reduce.",
+      "key_files": [
+        "csrc/impls/combine.cuh",
+        "csrc/impls/combine_prologue.cuh",
+        "csrc/kernels/combine.hpp",
+        "moonep/combine.py",
+        "moonep/combine_prologue.py",
+        "tests/test_combine.py"
+      ],
+      "maintainer": {"login": "xiangzhixyc", "id": 341355176},
+      "reviewers": [
+        {"login": "ctt284373", "id": 340404662},
+        {"login": "OtoriEmu000", "id": 335834228}
+      ]
+    },
+    "cpp-prefetch-grad-reduce": {
+      "name": "C++ Prefetch / Grad Reduce",
+      "description": "Prefetch (including LToKI host path) and gradient-reduction kernels and their Python wrappers. Combine prologue/epilogue behavior stays with cpp-combine.",
+      "key_files": [
+        "csrc/impls/prefetch.cuh",
+        "csrc/impls/grad_reduce.cuh",
+        "csrc/kernels/prefetch.hpp",
+        "csrc/kernels/grad_reduce.hpp",
+        "csrc/prefetch_ltoki.cc",
+        "csrc/prefetch_ltoki.hpp",
+        "moonep/prefetch.py",
+        "moonep/grad_reduce.py",
+        "tests/test_prefetch.py",
+        "tests/test_grad_reduce.py"
+      ],
+      "maintainer": {"login": "xiangzhixyc", "id": 341355176},
+      "reviewers": [
+        {"login": "ctt284373", "id": 340404662},
+        {"login": "OtoriEmu000", "id": 335834228}
+      ]
+    },
+    "ci": {
+      "name": "CI/CD",
+      "description": "Checkin and hardware test pipelines under .github (workflows other than the review automation, xtest infrastructure). Review routing, gate, commit checks and contribution skills belong to workflow; test launchers and benchmarks outside .github belong to other.",
+      "key_files": [
+        ".github/workflows/checkin.yml",
+        ".github/xtest/"
+      ],
+      "maintainer": {"login": "xiaoxiao-Shawn", "id": 359605308},
+      "reviewers": [
+        {"login": "guanqi808", "id": 340459893},
+        {"login": "xuyinxin-xyx", "id": 333302477}
+      ]
+    },
+    "workflow": {
+      "name": "Code Review / PR / Issue maintenance",
+      "description": "Review routing and invitation automation, Review Gate, review event/command handling, commit message and DCO checks, squash preview, the module catalog and contribution skills. Checkin pipelines belong to ci.",
+      "key_files": [
+        ".github/workflows/review-routing.yml",
+        ".github/workflows/review-module.yml",
+        ".github/workflows/review-gate.yml",
+        ".github/workflows/review-event.yml",
+        ".github/workflows/review-command.yml",
+        ".github/workflows/review-squash-preview.yml",
+        ".github/workflows/commit-checks.yml",
+        ".github/scripts/",
+        ".github/skills/",
+        ".agents/"
+      ],
+      "maintainer": {"login": "xiangzhixyc", "id": 341355176},
+      "reviewers": [
+        {"login": "OtoriEmu000", "id": 335834228},
+        {"login": "ctt284373", "id": 340404662}
+      ]
+    },
+    "other": {
+      "name": "Other",
+      "description": "General test launchers and utilities, benchmarks, documentation and uncovered scope: tests infrastructure (conftest, run_all_tests, kernel_test_utils, diff_reports, reference generators), benchmarks/, README, CONTRIBUTING, LICENSE and figures. Feature-specific test files stay with their feature module.",
+      "key_files": [
+        "tests/",
+        "benchmarks/",
+        "README.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        ".gitignore",
+        "figure/"
+      ],
+      "maintainer": {"login": "xiangzhixyc", "id": 341355176},
+      "reviewers": [
+        {"login": "ctt284373", "id": 340404662},
+        {"login": "OtoriEmu000", "id": 335834228}
+      ]
+    }
+  }
+}

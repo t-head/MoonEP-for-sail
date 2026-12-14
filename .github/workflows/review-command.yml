@@ -1,0 +1,17 @@
+name: MoonEP invitation trigger
+run-name: "MoonEP review for PR #${{ github.event.pull_request.number }}"
+
+on:
+  pull_request_target:
+    branches: [master, 'ppu-release-*']
+    types: [review_requested, review_request_removed]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.repository == 't-head/MoonEP-for-sail'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - run: python3 -c "print('Review invitations changed; refresh approval requirements.')"

@@ -211,8 +211,12 @@ Write concise English messages that describe the complete change.
 - Use a nonempty imperative title and leave the second line blank.
 - Explain the problem, solution, and relevant limitations. For breaking changes, include the impact and migration.
 - Reference a real, relevant issue. Use `Refs #123` for related or partial work; use `Closes` or `Fixes` only when
-  resolving it and intending closure. Cross-repository references (`Refs owner/repo#123`) are also accepted.
+  resolving it and intending closure. Cross-repository references (`Refs owner/repo#123`) and full GitHub issue URLs
+  are accepted.
 - Include an author-matching DCO sign-off as described under [Signed Commits](#signed-commits).
+- Do not add AI tools as `Co-authored-by` or `Signed-off-by` identities. Commit checks and squash previews reject
+  [known AI identities](.github/scripts/commit_attribution.py), not ordinary GitHub noreply addresses; preserve human
+  co-authors and sign-offs.
 
 **Recommended**
 
@@ -221,6 +225,13 @@ Write concise English messages that describe the complete change.
 - Prefer 1–3 short bullet points describing the main changes and their purpose.
 - Preserve proper nouns, acronyms, and code identifiers in titles.
 - Place the issue reference immediately before the sign-off block, with a blank line before this group.
+
+These preferences are not additional acceptance requirements. The [commit-checks workflow](.github/workflows/commit-checks.yml)
+reads the complete non-merge contribution range (`base..HEAD`) from Git objects in a temporary bare repository, without
+checking out or executing PR files and without the REST API's 250-commit limit. It checks nonempty titles, blank second
+lines, issue references (including optional colons such as `Fixes: #123`), author-matching DCO trailers and prohibited AI
+attribution across the message, publishing `MoonEP Commit Message & DCO` on the PR HEAD. Title length produces a notice
+only; semantic correctness and issue relevance still require review.
 
 Example (the issue number and identity are placeholders):
 
@@ -287,12 +298,45 @@ By making a contribution to this project, I certify that:
     this project or the open source license(s) involved.
 ```
 
-## Code Review Process
+## Code Review and Communication
 
-1. **Maintainer review**: MoonEP-for-sail maintainers review the design, implementation, and validation.
-2. **Discussion**: We may ask questions or request changes.
-3. **Iteration**: Address feedback and update the pull request.
-4. **Approval**: Once approved, the contribution can be merged.
+### Module Ownership and Review Routing
+
+Use the [module catalog](.github/skills/moonep-review-assignment/modules.json) to identify each module's maintainer and reviewer pool. The lead maintainers are `xiangzhixyc` and `lishusen2026`. The catalog covers the build system, C++ API/buffer runtime/JIT, the C++ communication phases (planning, dispatch/epilogue, combine/prologue, prefetch/grad-reduce), CI/CD, and contribution/review workflows.
+
+Follow the [module classification Skill](.github/skills/moonep-review-assignment/SKILL.md) when recommending review routing. Classify the complete diff by changed behavior, not by file ownership alone: API/buffer files, Python wrappers and shared headers can serve several modules. Representative `key_files` are not exclusive ownership rules; supporting tests/docs/build edits normally follow their feature.
+
+Recommend a primary module and at most one independently affected secondary module. For each, invite its maintainer and one reviewer from the rotating pool, skipping the PR author and deduplicating people. List other independently affected modules for optional manual review. Keep each maintainer separate from the module's reviewer pool.
+
+Limit `ci` to checkin pipelines and xtest infrastructure under `.github`; general test launchers, utilities and benchmarks outside `.github` belong to `other`, maintained by `xiangzhixyc`. Feature-specific tests still follow their feature. Review-policy automation, module catalogs and contribution skills belong to `workflow`.
+
+### Automatic Reviewer Invitations
+
+The [review-routing workflow](.github/workflows/review-routing.yml) classifies a PR once when it first becomes ready for review against `master` or `ppu-release-*`. It uses a pinned, tool-free GitHub Copilot CLI with the trusted module catalog and complete API diff. The classifier job needs `copilot-requests: write`; installation or classification failures stop routing rather than guessing ownership from paths. Workflows check out only the trusted workflow revision, never PR code.
+
+The [invitation workflow](.github/workflows/review-module.yml) invites the maintainer and one rotating reviewer for **each** primary/secondary module, excluding the author and deduplicating by stable GitHub ID. Each module rotates independently. Additional modules are listed for optional manual review. A maintainer author is skipped without escalating to a lead maintainer. Before enabling routing, ensure every configured member has repository access sufficient for GitHub review requests; the automation does not grant permissions or substitute other people when GitHub rejects an invitation.
+
+Choices and rotation are committed together before invitations to the dedicated `workflow/review` state branch, which is created automatically with `contents: write`. Keep this branch separate from source branches and restrict writes to trusted automation and authorized maintainers. Repository-wide invitation serialization and non-force ref updates protect rotation state. Failed runs reuse saved choices; later pushes, reopening and base changes reuse the saved classification and re-request all still-required listed reviewers who only reviewed older commits, including manually added reviewers. Reclassification withdraws obsolete automatic requests but preserves manual invitations and cancellations. Automatic reminders do not take ownership of manual requests, and manually taking over an automatic request prevents later automatic withdrawal. Failed or uncertain withdrawal results are checked against current GitHub state before retrying.
+
+To reclassify or retry an open, non-draft PR, run **Actions → Recommend MoonEP reviewers → Run workflow** on `master` with its `pr_number`. A single **Review modules** comment shows the selected modules, roles, classified commit and unavailable patches. Invitations do not approve changes; the separate Review Gate verifies human approval.
+
+### Review Gate
+
+The [review-gate workflow](.github/workflows/review-gate.yml) publishes `MoonEP Review Gate` on the current PR HEAD after routing, invitation changes and review events. Every invited individual listed in the module catalog must approve that HEAD; teams, bots and unlisted users do not affect the Gate. Coverage must include two distinct listed members and at least one maintainer of an affected primary/secondary module or a lead maintainer. An author who maintains a classified primary/secondary module counts as one slot, but at least one invited non-author must still approve; reviewer authors and authors who only maintain `additional_modules` receive no exemption.
+
+Manual invitation changes persist. Comments do not replace review verdicts, and dismissed or old-HEAD approvals do not count. Obsolete completed automatic reviews do not remain requirements after reclassification; pending obsolete requests still count until withdrawal succeeds. An unfinished invitation update blocks the Gate across commits until its saved routing run is retried. When the base branch deploys [review-event.yml](.github/workflows/review-event.yml), the PR must not delete it or remove its `pull_request_review` trigger, `name`, or `run-name` so later verdict changes can refresh the Gate. Run **Actions → Refresh MoonEP review gate → Run workflow** on `master` with `pr_number` for a manual refresh.
+
+To enforce these checks before merge, an administrator must require `MoonEP Commit Message & DCO` and `MoonEP Review Gate` in the target branch's protection or ruleset. These workflows report status only; they do not configure protection, grant permissions, approve or merge PRs.
+
+### Squash Message Preview
+
+For an open, non-draft, multi-commit PR targeting `master`, a green Review Gate triggers [MoonEP Commit Message Preview](.github/workflows/review-squash-preview.yml). A read-only, tool-free Copilot job reads contribution rules at the recorded PR base SHA and summarizes the complete final API diff and all original commits. The trusted script preserves original reference clauses, every issue target in lists, unmarked source references without inventing closing intent, and accepted human signing trailers; it removes exact duplicates in first-occurrence order and independently checks source issue targets. Missing or incomplete patches, including binary diffs, unavailable base rules, or histories beyond the preview API's 250-commit limit stop generation instead of producing a partial preview. This preview limit does not apply to the Git-based commit checks.
+
+The separate publisher rechecks HEAD, base, references, attribution and the automatic Gate state before posting **Suggested squash commit body**. It reuses current automatic previews and cleans stale HEAD/base, closed/draft PR or failed-Gate previews; a pending Gate does not generate a replacement. Review the printed commit SHA and paste the body into GitHub's **Squash and merge** description field, checking the GitHub-filled title separately. A preview is not approval, certification or an automatic merge.
+
+For a manual preview or regeneration, run **Actions → MoonEP Commit Message Preview → Run workflow** on `master` with `pr_number`; manual previews do not require or change the Gate. The generator has no repository write permission, while the publisher does not run the model. Known AI attribution in source commits is rejected rather than silently removed.
+
+Maintainers review contributions for correctness, synchronization, memory safety, numerical behavior, performance, supported-platform coverage, and consistency with the existing APIs. Respond to questions, update tests and documentation as needed, and keep validation results current when revising a pull request.
 
 ## Communication and Getting Help
 
