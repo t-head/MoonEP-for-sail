@@ -13,7 +13,43 @@
 #include <hggc.h>
 #include <hggc_bf16.h>
 
+#if !defined(MOONEP_USE_SDK_2V3) && __has_include(<sail/cooperative_groups.h>)
+#define MOONEP_USE_SDK_2V3
+#endif
+
 namespace moonep {
+
+__device__ __forceinline__ float2 ppu_bfloat1622float2(__ppu_bfloat162 x) {
+#if defined(MOONEP_USE_SDK_2V3)
+    return __hg_bfloat1622float2(x);
+#else
+    return __bfloat1622float2(x);
+#endif
+}
+
+__device__ __forceinline__ __ppu_bfloat162 ppu_float22bfloat162_rn(float2 x) {
+#if defined(MOONEP_USE_SDK_2V3)
+    return __hg_float22bfloat162_rn(x);
+#else
+    return __float22bfloat162_rn(x);
+#endif
+}
+
+__device__ __forceinline__ float ppu_bfloat162float(__ppu_bfloat16 x) {
+#if defined(MOONEP_USE_SDK_2V3)
+    return __hg_bfloat162float(x);
+#else
+    return __bfloat162float(x);
+#endif
+}
+
+__device__ __forceinline__ __ppu_bfloat16 ppu_float2bfloat16(float x) {
+#if defined(MOONEP_USE_SDK_2V3)
+    return __hg_float2bfloat16(x);
+#else
+    return __float2bfloat16(x);
+#endif
+}
 
 // grid_sync sentinel: per-round whole-grid increments sum to 0x80000000; a
 // flipped top bit means all arrived (matches DeepGEMM grid_sync / _common.py).
