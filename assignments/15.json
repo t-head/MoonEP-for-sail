@@ -1,0 +1,24 @@
+{
+  "classification": {
+    "author_id": 335834228,
+    "base_ref": "master",
+    "head_sha": "f417968423582338e8900f6460101e0dc95bd1f7",
+    "input_fingerprint": "a953a1d96048867f91baafc17a0ec667ff94740b8358c7de175c7d758b9b79de",
+    "omitted_patches": [],
+    "pr_number": 15,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "cpp-combine",
+        "cpp-api-runtime-jit"
+      ],
+      "reason": "`csrc/impls/combine.cuh` and `csrc/impls/combine_prologue.cuh` add `MOONEP_USE_SDK_2V3`-guarded BF16 conversion intrinsics (`__hg_*` vs legacy) inside combine receive/reduce and prologue kernels, so combine behavior is the primary review surface. `csrc/jit/compiler.hpp` updates JIT flag construction to define `-DMOONEP_USE_SDK_2V3` by SDK-header detection, changing the shared compile-time runtime contract that enables those kernel paths, so `cpp-api-runtime-jit` is secondary."
+    },
+    "run_number": 4
+  },
+  "pending_run_id": 49462263786,
+  "reviewers": {
+    "cpp-api-runtime-jit": 340404662,
+    "cpp-combine": 340404662
+  }
+}
