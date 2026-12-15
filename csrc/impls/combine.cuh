@@ -135,7 +135,7 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
                         const unsigned* w = reinterpret_cast<const unsigned*>(&v[u]);
                         #pragma unroll
                         for (int e = 0; e < 4; ++e) {
-                            const float2 f = __bfloat1622float2(
+                            const float2 f = ppu_bfloat1622float2(
                                 *reinterpret_cast<const __ppu_bfloat162*>(&w[e]));
                             acc[u][2 * e] += f.x;
                             acc[u][2 * e + 1] += f.y;
@@ -152,7 +152,7 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
                     unsigned* ow = reinterpret_cast<unsigned*>(&o);
                     #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        const __ppu_bfloat162 b2 = __float22bfloat162_rn(
+                        const __ppu_bfloat162 b2 = ppu_float22bfloat162_rn(
                             make_float2(acc[u][2 * e], acc[u][2 * e + 1]));
                         ow[e] = *reinterpret_cast<const unsigned*>(&b2);
                     }
@@ -236,7 +236,7 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
 
             const __ppu_bfloat16* row = stage_base + static_cast<long long>(st) * H;
             for (int j = 0; j < H_PER_THR; ++j)
-                acc[j] += __bfloat162float(row[j * NumThreads + tid]);
+                acc[j] += ppu_bfloat162float(row[j * NumThreads + tid]);
 
             // All threads are done with this stage; everyone helps refill it.
             __syncthreads();
@@ -246,7 +246,7 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
 
         __ppu_bfloat16* orow = output + static_cast<long long>(s) * H;
         for (int j = 0; j < H_PER_THR; ++j)
-            orow[j * NumThreads + tid] = __float2bfloat16(acc[j]);
+            orow[j * NumThreads + tid] = ppu_float2bfloat16(acc[j]);
     }
     }
 
