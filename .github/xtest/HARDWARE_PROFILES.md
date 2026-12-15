@@ -25,8 +25,15 @@ functional suite on one node.
 All paths are under `/wl_nas/devops/<run_id>-<run_attempt>/` on the runner and
 `/mnt/wl_nas/devops/<run_id>-<run_attempt>/` in worker pods:
 
-- `moonep-<plan>/node-<rank>/case-<index>.log`: separate raw log for every node and case;
-  each node records its status and wheel identity in `result.json`.
+- `cache/case-groups/<groups_sha256>/selection.json`: published atomically by
+  `stage-selection` after building and smoke-testing the wheel, before allocating
+  PPUs. The immutable manifest binds the source revision, wheel artifact ID and
+  ordered case lists (including their SHA-256). Workers and reconciliation both
+  verify the staged selection. The stage logs `groups_sha256`.
+- `moonep-<plan>/node-<rank>/case-<index>.log`: separate raw log for every node and case.
+- `moonep-<plan>/node-<rank>/result.json`: starts with an empty case list and uses
+  atomic replacement after each case. Already recorded cases remain unchanged;
+  the journal includes the source, wheel and case-list identities.
 - `moonep-<plan>/node-0/case-<index>.csv`: one benchmark table for the entire EP group.
   `bench_comm` performs cross-rank reductions and only global rank 0 writes the CSV.
 - `moonep-upload-ready/<plan>.json`: atomic, per-plan upload payload, published only
@@ -34,6 +41,10 @@ All paths are under `/wl_nas/devops/<run_id>-<run_attempt>/` on the runner and
   two-decimal mean across benchmark rows follow `MoonEP_test_suites`. Do not average
   the global table again across nodes. Functional cases carry empty metrics and
   their log paths. Log paths in the payload are relative to the run directory.
+
+The NAS reader uses the entire `<run_id>-<run_attempt>` directory as its results
+root. Use **Re-run all jobs** for a new attempt, so it builds and stages the new
+attempt's selection before hardware jobs start.
 
 Raw logs and upload-ready performance data are kept on NAS. This workflow does
 not upload worker logs to GitHub or submit the payload directly to QG/ES.

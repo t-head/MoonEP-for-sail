@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 from run_daily_cases import (
     PERF_METRICS, PLANS, command_argv, execute, load_plan, matrix, performance_metrics, reconcile,
+    require_staged_plan, selection, stage_selection,
 )
 
 
@@ -32,6 +34,65 @@ class DailyCasesTest(unittest.TestCase):
             self.assertEqual(len(load_plan(plan)[0]), count)
             self.assertIn("board-type=OAM-810E" if cards == 16 else "board-type=ZW-M890P", entry["selector"])
 
+    def test_incremental_selection_and_staging(self):
+        with patch.dict(os.environ, MOONEP_REVISION="a" * 40):
+            selected = selection("full", 123)
+            self.assertEqual(len(selected["plans"]), 5)
+            self.assertEqual(sum(len(plan["cases"]) for plan in selected["plans"]), 8)
+            self.assertEqual(selection("full", 123), selected)
+            for row in selected["plans"]:
+                cases, case_digest = load_plan(row["plan"])
+                self.assertEqual([item["id"] for item in row["cases"]], [case["id"] for case in cases])
+                self.assertEqual(row["case_list_sha256"], case_digest)
+            with tempfile.TemporaryDirectory() as tmp:
+                parent = Path(tmp)
+                digest = stage_selection("full", 123, parent)
+                member = parent / digest / "selection.json"
+                raw = member.read_bytes()
+                framed = b"\0\0\0\x0e" + b"selection.json" + len(raw).to_bytes(8, "big") + raw
+                self.assertEqual(hashlib.sha256(framed).hexdigest(), digest)
+                self.assertEqual(stage_selection("full", 123, parent), digest)
+                self.assertEqual(json.loads(raw), selected)
+                require_staged_plan(member.parent, "full", 123, "m890p-nodes8")
+                with self.assertRaisesRegex(ValueError, "digest or scheduled plan"):
+                    require_staged_plan(member.parent, "full", 124, "m890p-nodes8")
+                single = stage_selection("m890p-single", 123, parent)
+                with self.assertRaisesRegex(ValueError, "digest or scheduled plan"):
+                    require_staged_plan(parent / single, "m890p-single", 123, "m890p-nodes8")
+                member.write_bytes(b"{}")
+                with self.assertRaisesRegex(ValueError, "staged MoonEP Case selection differs"):
+                    stage_selection("full", 123, parent)
+                self.assertFalse(list(parent.glob(".staging-*")))
+
+    def test_journal_is_an_immutable_growing_prefix(self):
+        plan = "m890p-single"
+        cases, digest = load_plan(plan)
+        build = {"case_list_sha256": digest, "EXPECTED_WHEEL_SHA256": "wheel"}
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "source", Path(tmp) / "results"
+            for directory in ("tests", "benchmarks"):
+                (source / directory).mkdir(parents=True)
+            journal = output / "node-0" / "result.json"
+            observed = []
+
+            def wait(**kwargs):
+                observed.append(json.loads(journal.read_bytes())["cases"])
+                return 0
+
+            with patch.dict(os.environ, NNODES="1", NPROC_PER_NODE="8", MASTER_ADDR="127.0.0.1", NODE_RANK="0"), \
+                 patch("run_daily_cases.subprocess.Popen") as launch:
+                launch.return_value.wait.side_effect = wait
+                self.assertEqual(execute(plan, cases, build, source, output, 1), 0)
+                final = json.loads(journal.read_bytes())
+                self.assertEqual(final["build"], build)
+                self.assertEqual(observed, [[], final["cases"][:1]])
+                self.assertEqual([row["id"] for row in final["cases"]], [case["id"] for case in cases])
+                before = journal.read_bytes()
+                with self.assertRaises(FileExistsError):
+                    execute(plan, cases, build, source, output, 1)
+                self.assertEqual(journal.read_bytes(), before)
+                self.assertFalse(list(journal.parent.glob(".result.json.*")))
+
     def test_distributed_argv_is_rendered_per_node(self):
         for nodes in (2, 4, 8):
             cases, _ = load_plan(f"m890p-nodes{nodes}")
@@ -50,7 +111,7 @@ class DailyCasesTest(unittest.TestCase):
     def test_performance_csv_rejects_partial_invalid_or_wrong_ep_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "benchmark.csv"
-            for ep, values in [(16, []), (16, [""]), (16, [float("nan")]), (8, [10])]:
+            for ep, values in [(16, []), (16, [""]), (16, [float("nan")]), (16, [-1]), (8, [10])]:
                 with self.subTest(ep=ep, values=values):
                     write_benchmark_csv(path, ep, *values)
                     with self.assertRaises(ValueError):

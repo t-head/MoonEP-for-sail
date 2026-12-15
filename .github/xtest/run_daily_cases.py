@@ -52,8 +52,83 @@ PERF_METRICS = {
 }
 
 
+def json_bytes(data, *, canonical=False):
+    return (json.dumps(data, ensure_ascii=False, sort_keys=canonical, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
 def write_json(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    # One writer per node. Readers always see either the old prefix or the new one.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(json_bytes(data))
+            stream.close()
+            temporary.chmod(0o644)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def selection(profile, artifact_id):
+    if not re.fullmatch(r"[1-9][0-9]*", str(artifact_id)):
+        raise ValueError("invalid wheel artifact ID")
+    revision = os.environ["MOONEP_REVISION"]
+    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("invalid MoonEP source revision")
+    plans = []
+    for row in matrix(profile)["include"]:
+        plan = row["plan"]
+        cases, digest = load_plan(plan)
+        plans.append({"plan": plan, "nodes": PLANS[plan][1], "cards": row["cards"],
+                      "case_list_sha256": digest,
+                      "cases": [{"id": case["id"], "name": case["name"],
+                                 "processes_per_node": case["processes_per_node"],
+                                 "benchmark": is_benchmark(case)} for case in cases]})
+    return {"schema_version": 1, "repository": "t-head/moonep-for-sail", "source_revision": revision,
+            "build_artifact_id": str(artifact_id), "profile": profile, "plans": plans}
+
+
+def selection_digest(raw):
+    # Match the PCCL case-group filename/length framing, with a single member.
+    name = b"selection.json"
+    return hashlib.sha256(len(name).to_bytes(4, "big") + name + len(raw).to_bytes(8, "big") + raw).hexdigest()
+
+
+def verify_selection(path, raw):
+    member = path / "selection.json"
+    if (path.is_symlink() or not path.is_dir() or member.is_symlink() or not member.is_file()
+            or member.stat().st_size != len(raw) or member.read_bytes() != raw):
+        raise ValueError("staged MoonEP Case selection differs from the scheduled cases or build")
+
+
+def stage_selection(profile, artifact_id, parent):
+    parent.mkdir(parents=True, exist_ok=True)
+    raw = json_bytes(selection(profile, artifact_id), canonical=True)
+    digest = selection_digest(raw)
+    output = parent / digest
+    if not os.path.lexists(output):
+        # Same filesystem as the destination, so no reader sees a half-written selection.
+        with tempfile.TemporaryDirectory(prefix=".staging-", dir=parent) as name:
+            staging = Path(name)
+            member = staging / "selection.json"
+            member.write_bytes(raw)
+            member.chmod(0o644)
+            staging.chmod(0o755)
+            try:
+                staging.rename(output)
+            except OSError:
+                if not os.path.lexists(output):
+                    raise
+    verify_selection(output, raw)
+    return digest
+
+
+def require_staged_plan(path, profile, artifact_id, plan):
+    selected = selection(profile, artifact_id)
+    raw = json_bytes(selected, canonical=True)
+    if path.name != selection_digest(raw) or plan not in {row["plan"] for row in selected["plans"]}:
+        raise ValueError("staged selection digest or scheduled plan differs")
+    verify_selection(path, raw)
 
 
 def terminate_process(process):
@@ -145,6 +220,8 @@ def execute(plan, cases, identity, source, output, timeout):
     rank_output.mkdir(parents=True, exist_ok=False)
     env = {**os.environ, **DAILY_ENV}
     results = []
+    journal = rank_output / "result.json"
+    write_json(journal, {"build": identity, "node_rank": rank, "cases": results})
     with tempfile.TemporaryDirectory(prefix="moonep-daily-") as workdir:
         # Copy (not symlink): run_all_tests resolves its repository root from __file__.
         # The checkout must not shadow the installed wheel during the test imports.
@@ -171,7 +248,7 @@ def execute(plan, cases, identity, source, output, timeout):
                     raise
             results.append({"id": case["id"], "argv": argv, "return_code": code, "log": log,
                             "duration_seconds": round(time.monotonic() - started, 3)})
-            write_json(rank_output / "result.json", {"build": identity, "node_rank": rank, "cases": results})
+            write_json(journal, {"build": identity, "node_rank": rank, "cases": results})
             print(f"[{rank}] {case['name']} exited {code}", flush=True)
     return int(any(result["return_code"] != 0 for result in results))
 
@@ -187,7 +264,7 @@ def performance_metrics(path, total_ranks):
                 raise ValueError(f"benchmark CSV EP size does not match {total_ranks}: {path}")
             for metric, column in PERF_METRICS.items():
                 value = float(row[column])
-                if not math.isfinite(value):
+                if not math.isfinite(value) or value < 0:
                     raise ValueError(f"invalid {column} in {path}")
                 values[metric].append(value)
     if not values["plan_us"]:
@@ -209,7 +286,8 @@ def reconcile(plan, cases, identity, output, summary=None):
         if [row["id"] for row in rows] != expected:
             raise ValueError(f"incomplete case list on node {rank}")
         for index, row in enumerate(rows, 1):
-            if row["return_code"] != 0 or not (rank_output / f"case-{index}.log").is_file():
+            if (type(row["return_code"]) is not int or row["return_code"] != 0
+                    or row["log"] != f"case-{index}.log" or not (rank_output / row["log"]).is_file()):
                 raise ValueError(f"failed or missing case {row['id']} on node {rank}")
     statistics = []
     for index, case in enumerate(cases, 1):
@@ -234,18 +312,30 @@ def reconcile(plan, cases, identity, output, summary=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("matrix", "run", "reconcile"))
+    parser.add_argument("mode", choices=("matrix", "selection", "run", "reconcile"))
     parser.add_argument("selection", choices=("full", *PLANS))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--summary", type=Path, help="write the NAS payload after reconciling every node")
+    parser.add_argument("--stage-root", type=Path)
+    parser.add_argument("--build-artifact-id")
+    parser.add_argument("--selection-dir", type=Path)
+    parser.add_argument("--hardware-profile", choices=("full", *PLANS))
     parser.add_argument("--case-timeout", type=int, default=3600)
     args = parser.parse_args()
     if args.mode == "matrix":
         print(json.dumps(matrix(args.selection), separators=(",", ":")))
         return 0
+    if args.mode == "selection":
+        if args.stage_root is None or args.build_artifact_id is None:
+            parser.error("selection requires --stage-root and --build-artifact-id")
+        print(stage_selection(args.selection, args.build_artifact_id, args.stage_root))
+        return 0
     if args.selection == "full" or args.output is None or args.case_timeout < 1:
         parser.error("run/reconcile requires one plan, an output directory and a positive timeout")
+    if args.selection_dir is None or args.hardware_profile is None or args.build_artifact_id is None:
+        parser.error("run/reconcile requires --selection-dir, --hardware-profile and --build-artifact-id")
+    require_staged_plan(args.selection_dir, args.hardware_profile, args.build_artifact_id, args.selection)
     cases, digest = load_plan(args.selection)
     identity = {"plan": args.selection, "case_list_sha256": digest, **{
         key: os.environ[key] for key in ("MOONEP_REVISION", "BUILD_VERSION", "EXPECTED_WHEEL_SHA256")
