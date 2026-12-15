@@ -90,7 +90,7 @@ __global__ void combine_prologue_impl(__ppu_bfloat16* hidden_local,  // bf16 [Nv
                 const unsigned* w = reinterpret_cast<const unsigned*>(&v);
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const float2 f = __bfloat1622float2(
+                    const float2 f = ppu_bfloat1622float2(
                         *reinterpret_cast<const __ppu_bfloat162*>(&w[e]));
                     bacc[t][2 * e] = f.x;
                     bacc[t][2 * e + 1] = f.y;
@@ -110,7 +110,7 @@ __global__ void combine_prologue_impl(__ppu_bfloat16* hidden_local,  // bf16 [Nv
                     const unsigned* w = reinterpret_cast<const unsigned*>(&v);
                     #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        const float2 f = __bfloat1622float2(
+                        const float2 f = ppu_bfloat1622float2(
                             *reinterpret_cast<const __ppu_bfloat162*>(&w[e]));
                         bacc[t][2 * e] += f.x;
                         bacc[t][2 * e + 1] += f.y;
@@ -127,7 +127,7 @@ __global__ void combine_prologue_impl(__ppu_bfloat16* hidden_local,  // bf16 [Nv
                 unsigned* ow = reinterpret_cast<unsigned*>(&o);
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const __ppu_bfloat162 b2 = __float22bfloat162_rn(
+                    const __ppu_bfloat162 b2 = ppu_float22bfloat162_rn(
                         make_float2(bacc[t][2 * e], bacc[t][2 * e + 1]));
                     ow[e] = *reinterpret_cast<const unsigned*>(&b2);
                 }
@@ -151,7 +151,7 @@ __global__ void combine_prologue_impl(__ppu_bfloat16* hidden_local,  // bf16 [Nv
                 const int4 v = prow4[c];
                 const __ppu_bfloat16* h = reinterpret_cast<const __ppu_bfloat16*>(&v);
                 for (int e = 0; e < 8; ++e)
-                    acc[t * 8 + e] = __bfloat162float(h[e]);
+                    acc[t * 8 + e] = ppu_bfloat162float(h[e]);
             }
         }
 
@@ -165,7 +165,7 @@ __global__ void combine_prologue_impl(__ppu_bfloat16* hidden_local,  // bf16 [Nv
                     const int4 v = drow4[c];
                     const __ppu_bfloat16* h = reinterpret_cast<const __ppu_bfloat16*>(&v);
                     for (int e = 0; e < 8; ++e)
-                        acc[t * 8 + e] += __bfloat162float(h[e]);
+                        acc[t * 8 + e] += ppu_bfloat162float(h[e]);
                 }
             }
         }
@@ -177,7 +177,7 @@ __global__ void combine_prologue_impl(__ppu_bfloat16* hidden_local,  // bf16 [Nv
                 int4 v;
                 __ppu_bfloat16* h = reinterpret_cast<__ppu_bfloat16*>(&v);
                 for (int e = 0; e < 8; ++e)
-                    h[e] = __float2bfloat16(acc[t * 8 + e]);
+                    h[e] = ppu_float2bfloat16(acc[t * 8 + e]);
                 prow4w[c] = v;
             }
         }
