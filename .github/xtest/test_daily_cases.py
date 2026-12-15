@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from run_daily_cases import (
     PERF_METRICS, PLANS, command_argv, execute, load_plan, matrix, performance_metrics, reconcile,
+    selection, stage_selection,
 )
 
 
@@ -31,6 +32,17 @@ class DailyCasesTest(unittest.TestCase):
             self.assertEqual(entry["rack_policy"], "same" if nodes > 1 else "")
             self.assertEqual(len(load_plan(plan)[0]), count)
             self.assertIn("board-type=OAM-810E" if cards == 16 else "board-type=ZW-M890P", entry["selector"])
+
+    def test_incremental_selection_and_staging(self):
+        with patch.dict(os.environ, MOONEP_REVISION="a" * 40):
+            selected = selection("full", 123)
+            self.assertEqual(len(selected["plans"]), 5)
+            self.assertEqual(sum(len(plan["cases"]) for plan in selected["plans"]), 8)
+            self.assertEqual(selection("full", 123), selected)
+            with tempfile.TemporaryDirectory() as tmp:
+                digest = stage_selection("full", 123, tmp)
+                self.assertEqual(stage_selection("full", 123, tmp), digest)
+                self.assertEqual(json.loads((Path(tmp) / digest / "selection.json").read_text()), selected)
 
     def test_distributed_argv_is_rendered_per_node(self):
         for nodes in (2, 4, 8):

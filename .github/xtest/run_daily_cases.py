@@ -53,7 +53,45 @@ PERF_METRICS = {
 
 
 def write_json(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary = path.with_name('.' + path.name + '.tmp')
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def selection(profile, artifact_id):
+    if not re.fullmatch(r'[1-9][0-9]*', str(artifact_id)):
+        raise ValueError('invalid wheel artifact ID')
+    plans = []
+    for row in matrix(profile)['include']:
+        cases, digest = load_plan(row['plan'])
+        plans.append({'plan': row['plan'], 'nodes': PLANS[row['plan']][1], 'cards': row['cards'],
+                      'case_list_sha256': digest,
+                      'cases': [{'id': case['id'], 'name': case['name'],
+                                 'processes_per_node': case['processes_per_node'],
+                                 'benchmark': is_benchmark(case)} for case in cases]})
+    return {'schema_version': 1, 'repository': 't-head/moonep-for-sail',
+            'source_revision': os.environ['MOONEP_REVISION'], 'build_artifact_id': str(artifact_id),
+            'profile': profile, 'plans': plans}
+
+
+def stage_selection(profile, artifact_id, parent):
+    parent = Path(parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(selection(profile, artifact_id), ensure_ascii=False, sort_keys=True, indent=2,
+                      allow_nan=False) + '\n').encode()
+    name = b'selection.json'
+    digest = hashlib.sha256(len(name).to_bytes(4, 'big') + name + len(raw).to_bytes(8, 'big') + raw).hexdigest()
+    output = parent / digest
+    if output.exists():
+        if output.is_symlink() or not output.is_dir() or (output / 'selection.json').read_bytes() != raw:
+            raise ValueError('staged MoonEP Case selection differs')
+        return digest
+    staging = Path(tempfile.mkdtemp(prefix='.staging-', dir=parent))
+    (staging / 'selection.json').write_bytes(raw)
+    staging.replace(output)
+    return digest
+
+
 
 
 def terminate_process(process):
@@ -234,11 +272,13 @@ def reconcile(plan, cases, identity, output, summary=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("matrix", "run", "reconcile"))
+    parser.add_argument("mode", choices=("matrix", "selection", "run", "reconcile"))
     parser.add_argument("selection", choices=("full", *PLANS))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--summary", type=Path, help="write the NAS payload after reconciling every node")
+    parser.add_argument("--stage-root", type=Path)
+    parser.add_argument("--build-artifact-id")
     parser.add_argument("--case-timeout", type=int, default=3600)
     args = parser.parse_args()
     if args.mode == "matrix":
