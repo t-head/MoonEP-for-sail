@@ -78,6 +78,7 @@ jobs:
     timeout-minutes: 360
     outputs:
       artifact_sha256: ${{ steps.artifact.outputs.sha256 }}
+      artifact_id: ${{ steps.wheel-artifact.outputs.artifact-id }}
     env:
       source_home: /workspace/source/MoonEP
       build_output: /workspace/source/output
@@ -187,6 +188,7 @@ jobs:
           ls -lh
 
       - name: Upload SAIL wheel
+        id: wheel-artifact
         uses: actions/upload-artifact@v4
         with:
           name: moonep-sail-ubuntu2404-py312
@@ -260,9 +262,29 @@ jobs:
             "${IMAGE}" \
             bash /tmp/test-sail.sh
 
+  stage-selection:
+    name: Stage the selected Case identities on NAS
+    needs: [prepare, build, test]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 20
+    env:
+      MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: MoonEP
+          persist-credentials: false
+      - run: |
+          python3 -S -B MoonEP/.github/xtest/run_daily_cases.py selection \
+            '${{ inputs.hardware_profile || 'full' }}' --build-artifact-id '${{ needs.build.outputs.artifact_id }}' \
+            --stage-root '/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups'
+
   daily-hardware:
     name: MoonEP hardware (${{ matrix.plan }})
-    needs: [prepare, build, test]
+    needs: [prepare, build, test, stage-selection]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.hardware_matrix) }}
