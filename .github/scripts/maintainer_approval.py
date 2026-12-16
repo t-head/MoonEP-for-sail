@@ -48,12 +48,20 @@ def current_approvals(pr, reviews):
             and review['commit_id'] == pr['head']['sha']}
 
 
+def any_approval(api, candidates, approvals, context):
+    if candidates & approvals:
+        return True, f'{context} received an approval on the current commit', set()
+    names = ', '.join('@' + api.login(user_id) for user_id in sorted(candidates))
+    return False, f'{context} needs approval from any of {names}', candidates
+
+
 def module_approval(api, pr, modules, members, record, approvals):
-    if record.get('pending_run_id'):
-        return False, 'Invitation update incomplete; retry its routing run', set()
     classification = record['classification']
     if classification is None:
-        return False, 'Waiting for module classification; rerun routing', set()
+        candidates = members - {pr['user']['id']}
+        if not candidates:
+            return False, 'No listed module member other than the author remains', set()
+        return any_approval(api, candidates, approvals, 'PR without a saved classification')
     proposal = routing.validate_classification(classification, pr, modules)
     defaults = routing.default_invitees(proposal['modules'], modules, record['reviewers'], pr['user']['id'])
     history = api.pages(f"/issues/{pr['number']}/timeline")
@@ -61,11 +69,12 @@ def module_approval(api, pr, modules, members, record, approvals):
     if not required:
         return False, 'At least one invited module member other than the author must remain', set()
     primary_maintainers = {modules[module]['maintainer'] for module in proposal['modules']}
+    if pr['user']['id'] in primary_maintainers:
+        return any_approval(api, required, approvals, 'Maintainer-authored PR')
     eligible_maintainers = primary_maintainers | routing.lead_maintainers()
-    author_is_maintainer = pr['user']['id'] in primary_maintainers
-    if not author_is_maintainer and not (required & eligible_maintainers):
+    if not (required & eligible_maintainers):
         return False, 'Invite an affected module Maintainer or Lead Maintainer; only primary/secondary Maintainer authors are exempt', set()
-    if len(required) < 2 and not author_is_maintainer:
+    if len(required) < 2:
         return False, 'Invite another listed module member; Reviewer authors are not exempt', set()
     missing = required - approvals
     if missing:
@@ -132,24 +141,18 @@ def refresh(api, number):
     if not routing.eligible_pr(api, pr):
         return
     sha = pr['head']['sha']
-    status = next((item for item in api.pages(f'/commits/{sha}/statuses') if item['context'] == CHECK), {})
-    if (status.get('state'), status.get('description')) in {
-            ('pending', routing.UPDATE_PENDING), ('error', routing.UPDATE_FAILED)}:
-        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-            output.write(f'PR #{number}: invitation update incomplete; rerun the linked routing workflow.\n')
-        return
-    publish_status(api, sha, 'pending', 'Checking required reviewers approvals')
+    publish_status(api, sha, 'pending', 'Checking approvals for the current commit')
     try:
         modules, _ = routing.load_config()
         record = reviewer_state.read_pr_assignment(api, number)
         approvals = current_approvals(pr, api.pages(f'/pulls/{number}/reviews'))
-        ready, reason, missing = module_approval(api, pr, modules, routing.listed_members(modules), record, approvals)
+        ready, reason, _ = module_approval(api, pr, modules, routing.listed_members(modules), record, approvals)
         trigger_note = None
         if ready:
             trigger_note = verify_review_trigger(api, pr)
         if routing.snapshot(api.request('GET', f'/pulls/{number}')) != routing.snapshot(pr):
             raise ValueError('PR changed while checking approvals; rerun the Gate')
-        description = reason if len(reason) <= 140 else f'Awaiting {len(missing)} reviewers; see Details'
+        description = reason if len(reason) <= 140 else 'Awaiting approval. See Details for eligible reviewers.'
         publish_status(api, sha, 'success' if ready else 'pending', description)
         classification = record['classification']
         summary = f"### Review Gate · PR #{number}\n\n- Current HEAD: `{sha}`\n\n{reason}\n"

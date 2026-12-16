@@ -322,9 +322,15 @@ To reclassify or retry an open, non-draft PR, run **Actions → Recommend MoonEP
 
 ### Review Gate
 
-The [review-gate workflow](.github/workflows/review-gate.yml) publishes `MoonEP Review Gate` on the current PR HEAD after routing, invitation changes and review events. Every invited individual listed in the module catalog must approve that HEAD; teams, bots and unlisted users do not affect the Gate. Coverage must include two distinct listed members and at least one maintainer of an affected primary/secondary module or a lead maintainer. An author who maintains a classified primary/secondary module counts as one slot, but at least one invited non-author must still approve; reviewer authors and authors who only maintain `additional_modules` receive no exemption.
+The [review-gate workflow](.github/workflows/review-gate.yml) publishes `MoonEP Review Gate` on the current PR HEAD after routing, invitation changes and review events. Each refresh checks the latest reviews and invitations, even if routing failed or an invitation update is incomplete. Only approvals of the current HEAD from listed individuals other than the author count. Teams, bots and unlisted users do not count.
 
-Manual invitation changes persist. Comments do not replace review verdicts, and dismissed or old-HEAD approvals do not count. Obsolete completed automatic reviews do not remain requirements after reclassification; pending obsolete requests still count until withdrawal succeeds. An unfinished invitation update blocks the Gate across commits until its saved routing run is retried. When the base branch deploys [review-event.yml](.github/workflows/review-event.yml), the PR must not delete it or remove its `pull_request_review` trigger, `name`, or `run-name` so later verdict changes can refresh the Gate. Run **Actions → Refresh MoonEP review gate → Run workflow** on `master` with `pr_number` for a manual refresh.
+- **No saved classification.** Any one listed member other than the author can satisfy the Gate, even without an invitation.
+- **The author maintains a primary or secondary module.** Any one required reviewer can satisfy the Gate, whether invited automatically or manually. At least one eligible invitation must remain.
+- **All other authors of classified PRs.** Every required reviewer must approve. Invitations must cover at least two distinct listed members, including a maintainer of a primary or secondary module or a lead maintainer. This rule also applies to reviewer authors and authors who maintain only `additional_modules`.
+
+Manual invitation changes persist. Comments do not replace review verdicts, and dismissed or old-HEAD approvals do not count. After reclassification, obsolete completed automatic reviews no longer count as requirements. Pending obsolete requests still count until withdrawal succeeds.
+
+When the base branch deploys [review-event.yml](.github/workflows/review-event.yml), the PR must retain the workflow and its `pull_request_review` trigger, `name` and `run-name` so later verdict changes can refresh the Gate. Run **Actions → Refresh MoonEP review gate → Run workflow** on `master` with `pr_number` for a manual refresh.
 
 To enforce these checks before merge, an administrator must require `MoonEP Commit Message & DCO` and `MoonEP Review Gate` in the target branch's protection or ruleset. These workflows report status only; they do not configure protection, grant permissions, approve or merge PRs.
 
