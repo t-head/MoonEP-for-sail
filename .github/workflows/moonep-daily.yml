@@ -276,6 +276,7 @@ jobs:
       MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
       HARDWARE_PROFILE: ${{ needs.prepare.outputs.hardware_profile }}
       BUILD_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      RUN_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}
       STAGE_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups
     steps:
       - uses: actions/checkout@v4
@@ -299,6 +300,14 @@ jobs:
           [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
           printf 'groups_sha256=%s\n' "$digest" | tee -a "$GITHUB_OUTPUT"
           printf 'Case selection: `%s/%s/selection.json`\n' "$STAGE_ROOT" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Initialize cross-UID results directories
+        run: |
+          set -euo pipefail
+          # Hardware workers create plan directories while the Actions collector
+          # publishes final summaries under a different NAS identity.
+          mkdir -p "$RUN_ROOT/results/moonep-upload-ready"
+          chmod 1777 "$RUN_ROOT" "$RUN_ROOT/results" "$RUN_ROOT/results/moonep-upload-ready"
 
   daily-hardware:
     name: MoonEP hardware (${{ matrix.plan }})

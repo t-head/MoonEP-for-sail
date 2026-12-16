@@ -22,6 +22,14 @@ def write_benchmark_csv(path, ep, *values):
 
 
 class DailyCasesTest(unittest.TestCase):
+    def test_results_tree_is_initialized_for_cross_uid_publication(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows" / "moonep-daily.yml").read_text(encoding="utf-8")
+        initialize = workflow.index("Initialize cross-UID results directories")
+        hardware = workflow.index("daily-hardware:")
+        self.assertLess(initialize, hardware)
+        self.assertIn('mkdir -p "$RUN_ROOT/results/moonep-upload-ready"', workflow)
+        self.assertIn('chmod 1777 "$RUN_ROOT" "$RUN_ROOT/results" "$RUN_ROOT/results/moonep-upload-ready"', workflow)
+
     def test_full_and_individual_matrices(self):
         expected = [(0, 8, 2), (2, 8, 1), (4, 8, 1), (8, 8, 1), (0, 16, 3)]
         entries = matrix("full")["include"]
