@@ -1,0 +1,24 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "master",
+    "head_sha": "680a863e00ad870e263e46e3f6966bdcdf7df7eb",
+    "input_fingerprint": "408cf8f53e94bd07a7db76a20104859f94cf62815040075bc0abf4796f78c876",
+    "omitted_patches": [],
+    "pr_number": 20,
+    "proposal": {
+      "additional_modules": [
+        "cpp-api-runtime-jit"
+      ],
+      "modules": [
+        "cpp-dispatch"
+      ],
+      "reason": "Primary is **cpp-dispatch** because `csrc/impls/dispatch.cuh` changes send-path behavior by moving fresh-plan weight scattering to dedup-builder warps using `order_off`, while saved-plan reuse keeps `dst`-based weight handling, and `tests/test_dispatch.py` adds coverage for these dispatch/zero-fill semantics. Secondary is **cpp-api-runtime-jit** because `csrc/bindings.cu` and `csrc/kernels/dispatch.hpp` change the dispatch launch/binding contract (new `order_off` argument) that the Python wrapper `moonep/dispatch.py` must pass through."
+    },
+    "run_number": 10
+  },
+  "pending_run_id": 49761290747,
+  "reviewers": {
+    "cpp-dispatch": 340404662
+  }
+}
