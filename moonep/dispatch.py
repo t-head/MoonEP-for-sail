@@ -191,6 +191,7 @@ def launch_dispatch(
         primary_packed, kmask, kidx_to_loff,
         plan.dup_groups, plan.dup_loffs, plan.dup_counts, builder_bar,
         H, R, S, K, 2 * epn, NvS, NvS_padded, meta_stride, SRC_INFO_OFF,
-        num_sms, int(ctx['rank']), int(ctx['WEIGHTS_OFF']), int(ctx['BARRIER_OFF']),
+        num_sms, int(ctx['rank']), int(ctx['WEIGHTS_OFF']), int(ctx['ORDER_OFF']),
+        int(ctx['BARRIER_OFF']),
         with_weights, build_dedup_map, bool(pdl_trigger),
     )

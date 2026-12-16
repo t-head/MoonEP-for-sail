@@ -26,6 +26,18 @@ from tests.planning_reference import launch_planning_torch_reference
 
 DISPATCH_CASES = [
     KernelCase("balanced", S=256, K=8, epn=16, H=128, num_sms=32),
+    # More than one grid stride of weights, ending in a partial warp.
+    KernelCase(
+        "remote_weight_tail",
+        S=353,
+        K=3,
+        epn=8,
+        H=256,
+        num_sms=8,
+        token_padding=16,
+        routing="all_remote",
+        min_R=2,
+    ),
     KernelCase(
         "tiny_k1_no_padding",
         S=1,
@@ -92,6 +104,17 @@ DISPATCH_CASES = [
 ]
 
 ZERO_FILL_CASES = [
+    # Each active segment has more than a warp of padding and a partial tail.
+    KernelCase(
+        "multi_warp_padding",
+        S=17,
+        K=3,
+        epn=8,
+        H=3584,
+        num_sms=8,
+        token_padding=128,
+        routing="all_local",
+    ),
     KernelCase(
         "local_padding",
         S=17,
@@ -362,7 +385,8 @@ def test_dispatch_dedup_plan_clears_padding_with_weights(dist_env, case):
     )
 
 
-def test_dispatch_saved_plan_hidden_only_reuses_dst_and_skips_weights(dist_env):
+@pytest.mark.parametrize("with_weights", [False, True])
+def test_dispatch_saved_plan_reuses_dst(dist_env, with_weights):
     from moonep.dispatch import launch_dispatch
     from moonep.dispatch_epilogue import launch_dispatch_epilogue
     from moonep.planning import allocate_planning_outputs, launch_planning
@@ -403,20 +427,24 @@ def test_dispatch_saved_plan_hidden_only_reuses_dst_and_skips_weights(dist_env):
     torch.cuda.synchronize()
     weights_after_b = ctx["weights_buf_local"].clone()
 
-    launch_dispatch(ctx, hidden_a, None, plan_a, build_dedup_map=False)
+    launch_dispatch(ctx, hidden_a, weights_a if with_weights else None, plan_a,
+                    build_dedup_map=False)
     launch_dispatch_epilogue(ctx, plan_a)
     hidden_user = torch.empty_like(ctx["hidden_buf_local"])
     hidden_user.copy_(ctx["hidden_buf_local"])
     torch.cuda.synchronize()
 
+    weights_user = ctx["weights_buf_local"].view(torch.float32) if with_weights else None
     scatter_errors, checked = _verify_dispatch_by_dst(
-        ctx, case, rank, R, dst_a, check_weights=False, hidden_user=hidden_user
+        ctx, case, rank, R, dst_a, check_weights=with_weights,
+        hidden_user=hidden_user, weights_user=weights_user
     )
-    padding_errors, padding_rows = _zero_row_errors(plan_a.zero_fill_ranges, hidden_user)
-    weights_unchanged = torch.equal(ctx["weights_buf_local"], weights_after_b)
+    padding_errors, padding_rows = _zero_row_errors(
+        plan_a.zero_fill_ranges, hidden_user, weights_user
+    )
     dedup_unchanged = dedup_plan_fields_equal(plan_a, dedup_a_snapshot)
     errors = scatter_errors + padding_errors
-    if not weights_unchanged:
+    if not with_weights and not torch.equal(ctx["weights_buf_local"], weights_after_b):
         errors.append("weights_buf_local changed during hidden-only dispatch")
     if not dedup_unchanged:
         errors.append("saved plan dedup structures changed during reuse dispatch")
@@ -425,7 +453,7 @@ def test_dispatch_saved_plan_hidden_only_reuses_dst_and_skips_weights(dist_env):
         checked > 0 and padding_rows > 0 and not errors,
         rank,
         R,
-        "saved-plan hidden-only dispatch",
+        f"saved-plan dispatch with_weights={with_weights}",
         "; ".join(errors[:5]) or f"checked={checked}, padding_rows={padding_rows}",
     )
 

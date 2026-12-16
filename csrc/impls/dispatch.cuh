@@ -2,16 +2,17 @@
 
 // MoonEP dispatch kernel (C++ port of moonep/dispatch.py).
 //
-// Warp roles (mirrors the DSL layout, 96 + 32*DedupBuilderWarps threads):
+// Warp roles:
 //   warps [0, DataWarps)                 data warps: scatter a token row to its K
 //                                        destination slots on peer ranks with
-//                                        bulk or vectorized stores, and scatter the
-//                                        per-topk route weight into meta_buf.
+//                                        bulk or vectorized stores. On plan reuse,
+//                                        also scatter any requested weights.
 //   warp  DataWarps                      zero warp: zero the per-expert segment
 //                                        padding rows of the local NVL shard
 //                                        (driven by plan.zero_fill_ranges).
 //   warps [DataWarps+1, +DedupBuilderWarps)
 //                                        dedup builders (fresh planning only):
+//                                        scatter weights in expert order and
 //                                        materialize dup_groups / dup_loffs /
 //                                        dup_counts from the src_info
 //                                        provenance published by planning.
@@ -53,7 +54,7 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                               int* dup_loffs,                // int32 [NvS]
                               int* dup_counts,               // int32 [2]
                               int* builder_bar,              // int32 [1]
-                              int rank, int weights_off, int barrier_off) {
+                              int rank, int weights_off, int order_off, int barrier_off) {
     constexpr int H_BYTES = H * 2;
     constexpr int ROW_I4 = H_BYTES / 16;   // H % 8 == 0 is asserted host-side
     constexpr int ZERO_WARP = DataWarps;
@@ -105,7 +106,8 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                     rows[n_rows++] =
                         reinterpret_cast<int4*>(hidden_buf + drow * H_BYTES);
                 }
-                if (WithWeights and lane == 0)
+                // A saved plan owns dst, but not planning's temporary order.
+                if (WithWeights and not BuildDedupMap and lane == 0)
                     meta[static_cast<long long>(drank) * MetaStride + weights_off + loff] =
                         route_weights[sK + k];
             }
@@ -190,6 +192,12 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
         for (int g = bidx; g < ZeroGroups; g += NumSms) {
             const int pad_start = zero_fill_ranges[g * 2 + 0];
             const int n_pad = zero_fill_ranges[g * 2 + 1];
+            // Clear contiguous weights together, outside the hidden-row loop.
+            if constexpr (WithWeights) {
+                int* weights = meta + static_cast<long long>(rank) * MetaStride + weights_off;
+                for (int j = lane; j < n_pad; j += 32)
+                    weights[pad_start + j] = 0;
+            }
             for (int j = 0; j < n_pad; ++j) {
                 const int loff = pad_start + j;
                 const long long lrow =
@@ -197,8 +205,6 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                 int4* grow = reinterpret_cast<int4*>(hidden_buf + lrow * H_BYTES);
                 for (int i = lane; i < ROW_I4; i += 32)
                     grow[i] = z;
-                if (WithWeights and lane == 0)
-                    meta[static_cast<long long>(rank) * MetaStride + weights_off + loff] = 0;
             }
         }
     }
@@ -210,6 +216,21 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
         constexpr int CTA_BAR_COUNT = 32 * DedupBuilderWarps;
         const int gb = bidx * DedupBuilderWarps + (warp - DEDUP_START);
         const int is_leader = (gb == 0) ? 1 : 0;
+
+        // C1 groups routes by expert, so adjacent lanes generally write
+        // consecutive peer slots. Include duplicates: only payloads are deduped.
+        if constexpr (WithWeights) {
+            const int* order = meta + static_cast<long long>(rank) * MetaStride + order_off;
+            for (int j = gb * 32 + lane; j < S * K; j += n_builders * 32) {
+                const int i = order[j];
+                const int dv = dst[i];
+                const int raw = dv >= 0 ? dv : (-dv - 1);
+                const int drank = raw / NvS;
+                const int loff = raw - drank * NvS;
+                meta[static_cast<long long>(drank) * MetaStride + weights_off + loff] =
+                    route_weights[i];
+            }
+        }
 
         // Init the per-token primary-election scratch every fresh dispatch.
         constexpr int seg_pk = (R * S + n_builders - 1) / n_builders;
