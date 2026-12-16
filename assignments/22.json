@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "master",
+    "head_sha": "ca4372533c42705ecee4add77fd7870e0671e8ff",
+    "input_fingerprint": "1573a92dc0281de654946bce6d03a3f2b8faa2ca0e06667e9f73154ea0902575",
+    "omitted_patches": [],
+    "pr_number": 22,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "workflow"
+      ],
+      "reason": ".github/scripts/maintainer_approval.py changes Review Gate decision logic (module_approval/refresh) to allow maintainer-author and no-classification fallback approval paths and to recheck live approvals, which is review-routing/gate behavior. .github/skills/moonep-review-assignment/SKILL.md updates classifier contract/output rules for review automation prompts. CONTRIBUTING.md updates the documented Review Gate policy to match these workflow rule changes."
+    },
+    "run_number": 16
+  },
+  "pending_run_id": 49789972492,
+  "reviewers": {
+    "workflow": 335834228
+  }
+}
