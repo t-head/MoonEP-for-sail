@@ -125,8 +125,17 @@ class DailyCasesTest(unittest.TestCase):
             source = Path(tmp) / "source"
             for directory in ("tests", "benchmarks"):
                 (source / directory).mkdir(parents=True)
-            output = Path(tmp) / "results"
-            summary = Path(tmp) / "upload-ready.json"
+            attempt = Path(tmp) / "123-1"
+            results = attempt / "results"
+            output = results / f"moonep-{plan}"
+            summary = results / "moonep-upload-ready" / f"{plan}.json"
+            summary.parent.mkdir(parents=True)
+            with patch.dict(os.environ, MOONEP_REVISION="a" * 40):
+                groups = attempt / "cache" / "case-groups"
+                groups = groups / stage_selection(plan, 123, groups)
+            self.assertTrue((groups / "selection.json").is_file())
+            self.assertFalse(groups.is_relative_to(results))
+            self.assertFalse(results.is_relative_to(groups))
             env = {"NNODES": "2", "NPROC_PER_NODE": "8", "MASTER_ADDR": "pod0.service"}
             with patch.dict(os.environ, env), patch("run_daily_cases.subprocess.Popen") as launch:
                 launch.return_value.wait.return_value = 0
@@ -145,7 +154,13 @@ class DailyCasesTest(unittest.TestCase):
                 stats = json.loads(summary.read_text(encoding="utf-8"))["result_statistics"][0]
                 self.assertEqual(stats["data"], dict.fromkeys(PERF_METRICS, "15.00"))
                 self.assertEqual(stats["runtimeConfig"], {"node_num": 2, "ppu_num": 16})
-                self.assertEqual(stats["log_files"], [f"moonep-{plan}/node-{i}/case-1.log" for i in (0, 1)])
+                refs = [*stats["log_files"], stats["benchmark_csv"]]
+                self.assertEqual(refs, [f"moonep-{plan}/node-{i}/case-1.log" for i in (0, 1)]
+                                 + [f"moonep-{plan}/node-0/case-1.csv"])
+                self.assertTrue(all((results / ref).is_file() for ref in refs))
+                self.assertTrue(all(not (attempt / ref).exists() for ref in refs))
+                with self.assertRaisesRegex(ValueError, "unexpected results directory"):
+                    reconcile(plan, cases, build, results, summary)
                 with self.assertRaisesRegex(ValueError, "build identity"):
                     reconcile(plan, cases, {**build, "EXPECTED_WHEEL_SHA256": "other"}, output)
                 result_file = output / "node-1" / "result.json"

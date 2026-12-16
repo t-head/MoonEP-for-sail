@@ -322,8 +322,8 @@ jobs:
       EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
       BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
       MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
-      RESULT_NAS_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/moonep-${{ matrix.plan }}
-      UPLOAD_NAS_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/moonep-upload-ready
+      RESULT_NAS_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-${{ matrix.plan }}
+      UPLOAD_NAS_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-upload-ready
     steps:
       - name: Ensure Python is available in the job container
         run: |
@@ -377,7 +377,7 @@ jobs:
               --source "$SOURCE_DIR/MoonEP" \
               --hardware-profile '${{ env.HARDWARE_PROFILE }}' --build-artifact-id '${{ env.BUILD_ARTIFACT_ID }}' \
               --selection-dir '/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups/${{ env.GROUPS_SHA256 }}' \
-              --output '/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/moonep-${{ matrix.plan }}'
+              --output '/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-${{ matrix.plan }}'
 
       - name: Record separate worker logs on NAS
         if: always() && steps.hardware.outcome != 'skipped'
@@ -397,6 +397,7 @@ jobs:
       - name: Publish reconciled performance JSON to NAS
         run: |
           set -euo pipefail
+          umask 022
           mkdir -p "${UPLOAD_NAS_ROOT}"
           tmp=$(mktemp "${UPLOAD_NAS_ROOT}/.${PLAN}.XXXXXX")
           trap 'rm -f -- "$tmp"' EXIT

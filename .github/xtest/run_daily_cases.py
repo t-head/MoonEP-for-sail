@@ -275,6 +275,11 @@ def performance_metrics(path, total_ranks):
 
 
 def reconcile(plan, cases, identity, output, summary=None):
+    # References in the published JSON are relative to the NAS Results root,
+    # not to the attempt root or to the upload-ready directory.
+    if output.name != f"moonep-{plan}":
+        raise ValueError(f"unexpected results directory for {plan}: {output}")
+    plan_relpath = output.name
     _, nodes, _, _ = PLANS[plan]
     expected = [case["id"] for case in cases]
     for rank in range(nodes):
@@ -300,8 +305,8 @@ def reconcile(plan, cases, identity, output, summary=None):
             "runtimeConfig": {"node_num": nodes, "ppu_num": total_ranks},
             "data": metrics,
             "metrics": metrics,
-            "log_files": [f"moonep-{plan}/node-{rank}/case-{index}.log" for rank in range(nodes)],
-            "benchmark_csv": f"moonep-{plan}/{csv_relpath}" if csv_relpath else None,
+            "log_files": [f"{plan_relpath}/node-{rank}/case-{index}.log" for rank in range(nodes)],
+            "benchmark_csv": f"{plan_relpath}/{csv_relpath}" if csv_relpath else None,
         })
     if summary is not None:
         write_json(summary, {"schema_version": 1, "status": "PASSED", "build": identity,
