@@ -427,6 +427,11 @@ def test_dispatch_saved_plan_reuses_dst(dist_env, with_weights):
     torch.cuda.synchronize()
     weights_after_b = ctx["weights_buf_local"].clone()
 
+    if with_weights:
+        # A valid permutation would hide a saved plan's dependence on order.
+        start = rank * ctx["meta_chunk_padded"] + ctx["ORDER_OFF"]
+        ctx["meta_buf"][start:start + case.S * case.K].zero_()
+
     launch_dispatch(ctx, hidden_a, weights_a if with_weights else None, plan_a,
                     build_dedup_map=False)
     launch_dispatch_epilogue(ctx, plan_a)
