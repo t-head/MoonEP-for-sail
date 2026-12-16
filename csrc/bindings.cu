@@ -30,7 +30,7 @@ void launch_dispatch_cxx(const at::Tensor& hidden_sh, at::Tensor hidden_buf,
                          int64_t zero_groups, int64_t NvS, int64_t NvS_padded,
                          int64_t meta_stride, int64_t src_info_off,
                          int64_t num_sms, int64_t rank, int64_t weights_off,
-                         int64_t barrier_off,
+                         int64_t order_off, int64_t barrier_off,
                          bool with_weights, bool build_dedup_map, bool pdl_trigger) {
     moonep::launch_dispatch(
         hidden_sh.data_ptr(), hidden_buf.data_ptr(),
@@ -44,7 +44,7 @@ void launch_dispatch_cxx(const at::Tensor& hidden_sh, at::Tensor hidden_buf,
         static_cast<int>(NvS_padded), static_cast<int>(meta_stride),
         static_cast<int>(src_info_off), static_cast<int>(num_sms),
         static_cast<int>(rank), static_cast<int>(weights_off),
-        static_cast<int>(barrier_off),
+        static_cast<int>(order_off), static_cast<int>(barrier_off),
         with_weights, build_dedup_map, pdl_trigger, current_stream());
 }
 

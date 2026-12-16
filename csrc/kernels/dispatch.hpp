@@ -39,7 +39,7 @@ public:
         int* dup_loffs;
         int* dup_counts;
         int* builder_bar;
-        int rank, weights_off, barrier_off;
+        int rank, weights_off, order_off, barrier_off;
 
         jit::LaunchArgs launch_args;
     };
@@ -72,7 +72,7 @@ public:
             args.zero_fill_ranges, args.bar,
             args.primary_packed, args.kmask, args.kidx_to_loff,
             args.dup_groups, args.dup_loffs, args.dup_counts, args.builder_bar,
-            args.rank, args.weights_off, args.barrier_off));
+            args.rank, args.weights_off, args.order_off, args.barrier_off));
     }
 };
 
@@ -84,7 +84,7 @@ inline void launch_dispatch(const void* hidden_sh, void* hidden_buf,
                             void* builder_bar,
                             int H, int R, int S, int K, int zero_groups,
                             int NvS, int NvS_padded, int meta_stride, int src_info_off,
-                            int num_sms, int rank, int weights_off, int barrier_off,
+                            int num_sms, int rank, int weights_off, int order_off, int barrier_off,
                             bool with_weights, bool build_dedup_map, bool pdl_trigger,
                             const HGstream& stream) {
     MOONEP_HOST_ASSERT(H % 8 == 0);
@@ -92,7 +92,7 @@ inline void launch_dispatch(const void* hidden_sh, void* hidden_buf,
 
     pdl_trigger = false;
 
-    // 3 fixed warps (DataWarps + zero) + optional dedup builder warps.
+    // Data warps + zero warp + optional dedup builder warps.
     const int num_warps = kDispatchDataWarps + 1 +
                           (build_dedup_map ? kDedupBuilderWarps : 0);
     const int num_threads = num_warps * 32;
@@ -118,7 +118,7 @@ inline void launch_dispatch(const void* hidden_sh, void* hidden_buf,
         .dup_loffs = static_cast<int*>(dup_loffs),
         .dup_counts = static_cast<int*>(dup_counts),
         .builder_bar = static_cast<int*>(builder_bar),
-        .rank = rank, .weights_off = weights_off, .barrier_off = barrier_off,
+        .rank = rank, .weights_off = weights_off, .order_off = order_off, .barrier_off = barrier_off,
         // cooperative: the kernel's exit cross_rank_barrier uses the software
         // grid barrier, which requires all CTAs resident.
         .launch_args = jit::LaunchArgs(num_sms, num_threads, smem, /*cluster=*/1,
