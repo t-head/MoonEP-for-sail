@@ -45,11 +45,22 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                               int* dup_groups,               // int32 [NvS*3]
                               int* dup_loffs,                // int32 [NvS]
                               int* dup_counts,               // int32 [2]
-                              int* builder_bar,              // int32 [1]
+                              int* dispatch_counters,        // int32 [2]: builder barrier, next row
                               int rank, int weights_off, int order_off, int barrier_off) {
     constexpr int H_BYTES = H * 2;
     constexpr int ROW_I4 = H_BYTES / 16;   // H % 8 == 0 is asserted host-side
     constexpr int ZERO_WARP = BuildDedupMap ? DedupBuilderWarps : 0;
+    constexpr int token_stride = NumSms * DataWarps;
+    // On EP8, long bulk transfers amortize the atomic per row. Keep the
+    // static grid stride for short sequences and the vectorized fallback.
+#ifdef MOONEP_HAS_PPU_BULK
+    constexpr bool dynamic_rows =
+        R == 8 && S >= 4096 && H >= 1024 && H_BYTES % MOONEP_BULK_BYTES == 0;
+#else
+    constexpr bool dynamic_rows = false;
+#endif
+    int* builder_bar = dispatch_counters;
+    int* next_row = dispatch_counters + 1;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -60,9 +71,6 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
     // ================= data warps: row -> K destination scatters ============
     if (warp > ZERO_WARP) {
         const int data_warp = warp - ZERO_WARP - 1;
-        // A grid stride distributes the last partial batch across data warps.
-        // Per-CTA rounding leaves the last CTA short and extra rows on warp 0.
-        constexpr int token_stride = NumSms * DataWarps;
         // Decode the K destination rows first, then read the source row once
         // and broadcast it to every destination (repeated reads otherwise hit L2).
         //
@@ -74,7 +82,7 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
         // two apart. Rows that are not a 512 B multiple (the small-H unit tests)
         // keep the per-lane int4 broadcast. Both are warp-uniform in n_rows and
         // the destination set, which is what lets the bulk path stay collective.
-        for (int s = bidx * DataWarps + data_warp; s < S; s += token_stride) {
+        for (int s = bidx * DataWarps + data_warp; s < S;) {
             const int4* srow = reinterpret_cast<const int4*>(
                 hidden_sh + static_cast<long long>(s) * H_BYTES);
             const int sK = s * K;
@@ -171,6 +179,15 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                 }
             }
             __syncwarp();
+            if constexpr (dynamic_rows) {
+                // After the first grid stride, let idle warps take the next
+                // token. Peer writes can finish at very different rates even
+                // when the warps have the same number of rows to send.
+                const int ticket = lane == 0 ? atom_add_relaxed_gpu_s32(next_row, 1) : 0;
+                s = token_stride + __shfl_sync(0xffffffff, ticket, 0);
+            } else {
+                s += token_stride;
+            }
         }
     }
 
@@ -351,6 +368,12 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
     // ================= exit: publish NVL writes to peer ranks ===============
     cross_rank_barrier(meta, MetaStride, barrier_off, rank, R,
                        bar, NumSms, num_threads, tid);
+    // All warps have stopped claiming rows. Reset in the kernel so graph
+    // replays and saved-plan launches need no separate initialization.
+    if constexpr (dynamic_rows) {
+        if (bidx == 0 && tid == 0)
+            *next_row = 0;
+    }
 }
 
 }  // namespace moonep

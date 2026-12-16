@@ -156,7 +156,7 @@ def _log_context_buffer_size(ctx: dict) -> None:
             'primary_packed',
             'kmask',
             'kidx_to_loff',
-            'builder_bar',
+            'dispatch_counters',
         )
     )
 
@@ -353,12 +353,13 @@ def _create_context(
     grid_sync_bar = torch.zeros(1, dtype=torch.int32, device=dev)
     # Dispatch builder scratch for fresh planning. ``kidx_to_loff`` maps each
     # (source rank, token, topk index) key to the local NvS slot used later when
-    # expanding duplicate groups. ``builder_bar`` is a self-resetting TAG
-    # counter, so it is initialized once like grid_sync_bar.
+    # expanding duplicate groups.
     primary_packed = torch.empty(R * S, dtype=torch.int32, device=dev)
     kmask = torch.empty(R * S, dtype=torch.int32, device=dev)
     kidx_to_loff = torch.empty(R * S * K, dtype=torch.int32, device=dev)
-    builder_bar = torch.zeros(1, dtype=torch.int32, device=dev)
+    # Word 0 is the self-resetting builder barrier. Word 1 assigns token rows
+    # to data warps and is reset by dispatch, including on saved-plan launches.
+    dispatch_counters = torch.zeros(2, dtype=torch.int32, device=dev)
 
     ctx = {
         'rank': rank,
@@ -393,7 +394,7 @@ def _create_context(
         'primary_packed': primary_packed,
         'kmask': kmask,
         'kidx_to_loff': kidx_to_loff,
-        'builder_bar': builder_bar,
+        'dispatch_counters': dispatch_counters,
         'num_vblocks': num_vblocks,
         # Local views
         'hidden_buf_local': hidden_buf[rank * NvS_padded: rank * NvS_padded + NvS],
@@ -523,7 +524,7 @@ class Buffer:
             'primary_packed',
             'kmask',
             'kidx_to_loff',
-            'builder_bar',
+            'dispatch_counters',
         ):
             ctx.pop(key, None)
         ctx.clear()
