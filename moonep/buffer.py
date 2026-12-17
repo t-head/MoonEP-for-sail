@@ -139,15 +139,22 @@ def _exchange_ipc_fds(
                              os.path.join(dir_path, f"rank_{dst}"))
 
         fds = {}
-        while len(fds) < len(sender_ranks):
-            msg, ancdata, _flags, _addr = sock.recvmsg(16, socket.CMSG_SPACE(4))
-            src_rank = struct.unpack("<i", msg[:4])[0]
-            for level, ctype, cdata in ancdata:
-                if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
-                    fds[src_rank] = struct.unpack("<i", cdata[:4])[0]
-                    break
-            else:
-                raise RuntimeError("received IPC message without an fd")
+        try:
+            while len(fds) < len(sender_ranks):
+                msg, ancdata, _flags, _addr = sock.recvmsg(16, socket.CMSG_SPACE(4))
+                src_rank = struct.unpack("<i", msg[:4])[0]
+                for level, ctype, cdata in ancdata:
+                    if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
+                        fds[src_rank] = struct.unpack("<i", cdata[:4])[0]
+                        break
+                else:
+                    raise RuntimeError("received IPC message without an fd")
+        except Exception:
+            # SCM_RIGHTS fds are plain ints owned by this process; sock.close()
+            # below does not close them, so drop any already received.
+            for fd in fds.values():
+                os.close(fd)
+            raise
     finally:
         sock.close()
         # Everyone has received their fds; safe to tear down the sockets and
@@ -198,9 +205,11 @@ def _map_nvl_dist_tensor(
             use_fabric=True,
         )
     else:
-        fds = _exchange_ipc_fds(local_fd, list(range(world_size)),
-                                local_rank, world_size, group)
-        os.close(local_fd)
+        try:
+            fds = _exchange_ipc_fds(local_fd, list(range(world_size)),
+                                    local_rank, world_size, group)
+        finally:
+            os.close(local_fd)
         all_fds = [fds[r] for r in range(world_size)]
         try:
             full_tensor = nvl_dist_map(
@@ -276,10 +285,12 @@ def create_nvl_single_owner_tensor(
             local_rank=0, world_size=1, use_fabric=True,
         )
     else:
-        fds = _exchange_ipc_fds(local_fd, [owner_rank], local_rank, world_size,
-                                group=None)
-        if local_fd is not None:
-            os.close(local_fd)
+        try:
+            fds = _exchange_ipc_fds(local_fd, [owner_rank], local_rank,
+                                    world_size, group=None)
+        finally:
+            if local_fd is not None:
+                os.close(local_fd)
         owner_fd = fds[owner_rank]
         try:
             tensor = nvl_dist_map(
