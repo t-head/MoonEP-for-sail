@@ -138,6 +138,34 @@ ZERO_FILL_CASES = [
     ),
 ]
 
+SAVED_PLAN_CASES = [
+    KernelCase(
+        "saved_plan",
+        S=17,
+        K=3,
+        epn=8,
+        H=64,
+        num_sms=8,
+        token_padding=16,
+        routing="all_remote",
+        min_R=2,
+    ),
+    # Exercise the ticket counter across two fresh plans and reuse of the
+    # first plan, with a partial last batch of rows.
+    KernelCase(
+        "saved_plan_dynamic_tail",
+        S=4097,
+        K=3,
+        epn=8,
+        H=1024,
+        num_sms=39,
+        token_padding=16,
+        routing="all_remote",
+        min_R=8,
+        max_R=8,
+    ),
+]
+
 LARGE_DISPATCH_CASES = [
     KernelCase(
         "large_hidden_stride_spotcheck",
@@ -151,16 +179,19 @@ LARGE_DISPATCH_CASES = [
     # ranks, so 112 per rank. `epn` is per-rank, hence E only comes out at 896
     # for R=8 and the case is pinned there -- on any other world size it would
     # be measuring a different model.
-    KernelCase(
-        "e896_h3584_k16_s8192_8rank",
-        S=8192,
-        K=16,
-        epn=112,
-        H=3584,
-        num_sms=32,
-        min_R=8,
-        max_R=8,
-    ),
+    *[
+        KernelCase(
+            "e896_h3584_k16_s8192_8rank" if sms == 32 else f"e896_h3584_k16_s8192_8rank_{sms}sm",
+            S=8192,
+            K=16,
+            epn=112,
+            H=3584,
+            num_sms=sms,
+            min_R=8,
+            max_R=8,
+        )
+        for sms in (32, 8, 10, 12)
+    ],
 ]
 
 
@@ -386,23 +417,13 @@ def test_dispatch_dedup_plan_clears_padding_with_weights(dist_env, case):
 
 
 @pytest.mark.parametrize("with_weights", [False, True])
-def test_dispatch_saved_plan_reuses_dst(dist_env, with_weights):
+@pytest.mark.parametrize("case", case_params(SAVED_PLAN_CASES))
+def test_dispatch_saved_plan_reuses_dst(dist_env, with_weights, case):
     from moonep.dispatch import launch_dispatch
     from moonep.dispatch_epilogue import launch_dispatch_epilogue
     from moonep.planning import allocate_planning_outputs, launch_planning
 
     rank, R = dist_env
-    case = KernelCase(
-        "saved_plan",
-        S=17,
-        K=3,
-        epn=8,
-        H=64,
-        num_sms=8,
-        token_padding=16,
-        routing="all_remote",
-        min_R=2,
-    )
     ctx = init_case(case, R)
 
     hidden_a = _traceable_hidden(rank, case.S, case.H)
@@ -453,6 +474,8 @@ def test_dispatch_saved_plan_reuses_dst(dist_env, with_weights):
         errors.append("weights_buf_local changed during hidden-only dispatch")
     if not dedup_unchanged:
         errors.append("saved plan dedup structures changed during reuse dispatch")
+    if ctx["dispatch_counters"][1].item() != 0:
+        errors.append("dispatch did not reset the next-row counter")
 
     assert_all_ranks(
         checked > 0 and padding_rows > 0 and not errors,

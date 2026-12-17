@@ -16,8 +16,7 @@ inline HGstream current_stream() {
 }
 
 // C++/JIT dispatch entry. Mirrors the argument list of the CuTe DSL
-// `moonep.dispatch.launch_dispatch` kernel launch; all validation stays on the
-// Python side so the existing input-rejection tests keep working.
+// `moonep.dispatch.launch_dispatch` kernel launch.
 void launch_dispatch_cxx(const at::Tensor& hidden_sh, at::Tensor hidden_buf,
                          const at::Tensor& route_weights, const at::Tensor& dst,
                          at::Tensor meta, const at::Tensor& zero_fill_ranges,
@@ -25,20 +24,23 @@ void launch_dispatch_cxx(const at::Tensor& hidden_sh, at::Tensor hidden_buf,
                          at::Tensor primary_packed, at::Tensor kmask,
                          at::Tensor kidx_to_loff,
                          at::Tensor dup_groups, at::Tensor dup_loffs,
-                         at::Tensor dup_counts, at::Tensor builder_bar,
+                         at::Tensor dup_counts, at::Tensor dispatch_counters,
                          int64_t H, int64_t R, int64_t S, int64_t K,
                          int64_t zero_groups, int64_t NvS, int64_t NvS_padded,
                          int64_t meta_stride, int64_t src_info_off,
                          int64_t num_sms, int64_t rank, int64_t weights_off,
                          int64_t order_off, int64_t barrier_off,
                          bool with_weights, bool build_dedup_map, bool pdl_trigger) {
+    // Older callers passed a single barrier word or aliased dst on reuse.
+    TORCH_CHECK(dispatch_counters.numel() == 2 && !dispatch_counters.is_alias_of(dst),
+                "dispatch requires two dedicated counter words");
     moonep::launch_dispatch(
         hidden_sh.data_ptr(), hidden_buf.data_ptr(),
         route_weights.data_ptr(), dst.data_ptr(), meta.data_ptr(),
         zero_fill_ranges.data_ptr(), bar.data_ptr(),
         primary_packed.data_ptr(), kmask.data_ptr(), kidx_to_loff.data_ptr(),
         dup_groups.data_ptr(), dup_loffs.data_ptr(), dup_counts.data_ptr(),
-        builder_bar.data_ptr(),
+        dispatch_counters.data_ptr(),
         static_cast<int>(H), static_cast<int>(R), static_cast<int>(S),
         static_cast<int>(K), static_cast<int>(zero_groups), static_cast<int>(NvS),
         static_cast<int>(NvS_padded), static_cast<int>(meta_stride),

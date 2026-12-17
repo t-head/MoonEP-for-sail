@@ -3,19 +3,11 @@
 // MoonEP dispatch kernel (C++ port of moonep/dispatch.py).
 //
 // Warp roles:
-//   warps [0, DataWarps)                 data warps: scatter a token row to its K
-//                                        destination slots on peer ranks with
-//                                        bulk or vectorized stores. On plan reuse,
-//                                        also scatter any requested weights.
-//   warp  DataWarps                      zero warp: zero the per-expert segment
-//                                        padding rows of the local NVL shard
-//                                        (driven by plan.zero_fill_ranges).
-//   warps [DataWarps+1, +DedupBuilderWarps)
-//                                        dedup builders (fresh planning only):
-//                                        scatter weights in expert order and
-//                                        materialize dup_groups / dup_loffs /
-//                                        dup_counts from the src_info
-//                                        provenance published by planning.
+//   [0, ZERO_WARP)   Fresh plans only: scatter weights in expert order and
+//                    build dup_groups / dup_loffs / dup_counts from src_info.
+//   Next PaddingWarps clear the local shard's padding via zero_fill_ranges.
+//   Remaining warps  Scatter token rows to peer slots. On plan reuse, also
+//                    scatter any requested weights.
 //
 // Exit barrier is cross_rank_barrier: dispatch writes peer NVL hidden_buf /
 // weight slots, then publishes them via grid_sync + system-scope release/acquire
@@ -38,8 +30,8 @@ __device__ constexpr int MOONEP_INT32_MAX = 0x7FFFFFFF;
 
 template <int H, int R, int S, int K, int ZeroGroups, int NvS, int NvSPadded,
           int MetaStride, int SrcInfoOff, int NumSms, int DataWarps,
-          int DedupBuilderWarps, bool WithWeights, bool BuildDedupMap,
-          bool PdlTrigger>
+          int DedupBuilderWarps, int PaddingWarps, bool WithWeights,
+          bool BuildDedupMap, bool PdlTrigger>
 __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                               char* hidden_buf,              // bf16 [R*NvSPadded, H]
                               const int* route_weights,      // int32 view of fp32 [S, K]
@@ -53,12 +45,23 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                               int* dup_groups,               // int32 [NvS*3]
                               int* dup_loffs,                // int32 [NvS]
                               int* dup_counts,               // int32 [2]
-                              int* builder_bar,              // int32 [1]
+                              int* dispatch_counters,        // int32 [2]: builder barrier, next row
                               int rank, int weights_off, int order_off, int barrier_off) {
     constexpr int H_BYTES = H * 2;
     constexpr int ROW_I4 = H_BYTES / 16;   // H % 8 == 0 is asserted host-side
-    constexpr int ZERO_WARP = DataWarps;
-    constexpr int DEDUP_START = DataWarps + 1;
+    constexpr int ZERO_WARP = BuildDedupMap ? DedupBuilderWarps : 0;
+    constexpr int FIRST_DATA_WARP = ZERO_WARP + PaddingWarps;
+    constexpr int token_stride = NumSms * DataWarps;
+    // On EP8, long bulk transfers amortize the atomic per row. Keep the
+    // static grid stride for short sequences and the vectorized fallback.
+#ifdef MOONEP_HAS_PPU_BULK
+    constexpr bool dynamic_rows =
+        R == 8 && S >= 4096 && H >= 1024 && H_BYTES % MOONEP_BULK_BYTES == 0;
+#else
+    constexpr bool dynamic_rows = false;
+#endif
+    int* builder_bar = dispatch_counters;
+    int* next_row = dispatch_counters + 1;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -67,10 +70,8 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
     const int num_threads = static_cast<int>(blockDim.x);
 
     // ================= data warps: row -> K destination scatters ============
-    if (warp < DataWarps) {
-        constexpr int tpb = (S + NumSms - 1) / NumSms;
-        const int s_beg = bidx * tpb;
-        const int s_end = (s_beg + tpb) < S ? (s_beg + tpb) : S;
+    if (warp >= FIRST_DATA_WARP) {
+        const int data_warp = warp - FIRST_DATA_WARP;
         // Decode the K destination rows first, then read the source row once
         // and broadcast it to every destination (repeated reads otherwise hit L2).
         //
@@ -82,7 +83,7 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
         // two apart. Rows that are not a 512 B multiple (the small-H unit tests)
         // keep the per-lane int4 broadcast. Both are warp-uniform in n_rows and
         // the destination set, which is what lets the bulk path stay collective.
-        for (int s = s_beg + warp; s < s_end; s += DataWarps) {
+        for (int s = bidx * DataWarps + data_warp; s < S;) {
             const int4* srow = reinterpret_cast<const int4*>(
                 hidden_sh + static_cast<long long>(s) * H_BYTES);
             const int sK = s * K;
@@ -125,14 +126,11 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                 // extents are compile-time (H_BYTES % 512 == 0), so the group
                 // count and the tail are constants and unroll cleanly.
                 //
-                // 8 rather than 4: in-flight width is what this path is short of,
-                // and widening it is worth more than keeping the tail empty. At
-                // H=3584 (14 chunks, so 1 group plus a 6-chunk tail) it buys 18%
-                // on dispatch fwd; H=7168 divides evenly either way and does not
-                // care. Narrowing to 2 to clear the tail measured 27% *worse*.
+                // At EP8, H=3584 fits in one 14-chunk broadcast, avoiding a
+                // second traversal of the destinations for a six-chunk tail.
                 constexpr int CHUNK_I4 = MOONEP_BULK_BYTES / 16;
                 constexpr int NCHUNK = ROW_I4 / CHUNK_I4;
-                constexpr int BULK_UNROLL = 8;
+                constexpr int BULK_UNROLL = R == 8 && NCHUNK == 14 ? NCHUNK : 8;
                 constexpr int NGROUP = NCHUNK / BULK_UNROLL;
                 constexpr int NTAIL = NCHUNK % BULK_UNROLL;
 
@@ -182,23 +180,40 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                 }
             }
             __syncwarp();
+            if constexpr (dynamic_rows) {
+                // After the first grid stride, let idle warps take the next
+                // token. Peer writes can finish at very different rates even
+                // when the warps have the same number of rows to send.
+                const int ticket = lane == 0 ? atom_add_relaxed_gpu_s32(next_row, 1) : 0;
+                s = token_stride + __shfl_sync(0xffffffff, ticket, 0);
+            } else {
+                s += token_stride;
+            }
         }
     }
 
-    // ================= zero warp: segment-padding zero-fill =================
-    if (warp == ZERO_WARP) {
+    // ================= padding warps: segment-padding zero-fill =================
+    if (warp >= ZERO_WARP && warp < FIRST_DATA_WARP) {
+        // Padding lengths vary by expert. Stripe each range across warps so
+        // long ranges do not all land on one zero warp. Cap the fan-out to
+        // bound repeated range reads. Each weight stripe spans a full warp.
+        constexpr int padding_workers = NumSms * PaddingWarps;
+        constexpr int splits = padding_workers < 16 ? padding_workers : 16;
+        const int worker = (warp - ZERO_WARP) * NumSms + bidx;
         int4 z;
         z.x = 0; z.y = 0; z.z = 0; z.w = 0;
-        for (int g = bidx; g < ZeroGroups; g += NumSms) {
+        for (int part = worker; part < ZeroGroups * splits; part += padding_workers) {
+            const int g = part / splits;
+            const int split = part % splits;
             const int pad_start = zero_fill_ranges[g * 2 + 0];
             const int n_pad = zero_fill_ranges[g * 2 + 1];
             // Clear contiguous weights together, outside the hidden-row loop.
             if constexpr (WithWeights) {
                 int* weights = meta + static_cast<long long>(rank) * MetaStride + weights_off;
-                for (int j = lane; j < n_pad; j += 32)
+                for (int j = split * 32 + lane; j < n_pad; j += splits * 32)
                     weights[pad_start + j] = 0;
             }
-            for (int j = 0; j < n_pad; ++j) {
+            for (int j = split; j < n_pad; j += splits) {
                 const int loff = pad_start + j;
                 const long long lrow =
                     static_cast<long long>(rank) * NvSPadded + loff;
@@ -210,11 +225,11 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
     }
 
     // ================= dedup builders (fresh planning only) =================
-    if (BuildDedupMap and warp >= DEDUP_START) {
+    if (BuildDedupMap and warp < ZERO_WARP) {
         constexpr int n_builders = NumSms * DedupBuilderWarps;
         constexpr int CTA_BAR_ID = 8;
         constexpr int CTA_BAR_COUNT = 32 * DedupBuilderWarps;
-        const int gb = bidx * DedupBuilderWarps + (warp - DEDUP_START);
+        const int gb = bidx * DedupBuilderWarps + warp;
         const int is_leader = (gb == 0) ? 1 : 0;
 
         // C1 groups routes by expert, so adjacent lanes generally write
@@ -245,7 +260,7 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
 
         // Phase 1: init published.
         named_barrier_sync(CTA_BAR_ID, CTA_BAR_COUNT);
-        if (warp == DEDUP_START)
+        if (warp == 0)
             cross_warp_sync(builder_bar, NumSms, is_leader);
         named_barrier_sync(CTA_BAR_ID, CTA_BAR_COUNT);
 
@@ -274,7 +289,7 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
 
         // Phase 2: primary election published.
         named_barrier_sync(CTA_BAR_ID, CTA_BAR_COUNT);
-        if (warp == DEDUP_START)
+        if (warp == 0)
             cross_warp_sync(builder_bar, NumSms, is_leader);
         named_barrier_sync(CTA_BAR_ID, CTA_BAR_COUNT);
 
@@ -356,6 +371,12 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
     // ================= exit: publish NVL writes to peer ranks ===============
     cross_rank_barrier(meta, MetaStride, barrier_off, rank, R,
                        bar, NumSms, num_threads, tid);
+    // All warps have stopped claiming rows. Reset in the kernel so graph
+    // replays and saved-plan launches need no separate initialization.
+    if constexpr (dynamic_rows) {
+        if (bidx == 0 && tid == 0)
+            *next_row = 0;
+    }
 }
 
 }  // namespace moonep

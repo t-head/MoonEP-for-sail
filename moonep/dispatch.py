@@ -95,7 +95,6 @@ def _check_dedup_builder_tensors(ctx: dict, dev: torch.device) -> None:
     _check_scratch("primary_packed", R * S)
     _check_scratch("kmask", R * S)
     _check_scratch("kidx_to_loff", R * S * K)
-    _check_scratch("builder_bar", 1)
 
 
 def launch_dispatch(
@@ -155,6 +154,9 @@ def launch_dispatch(
     assert ctx['grid_sync_bar'].dtype == torch.int32 and ctx['grid_sync_bar'].is_contiguous()
     assert ctx['grid_sync_bar'].numel() == 1
     assert ctx['grid_sync_bar'].device == hidden_sh.device
+    dispatch_counters = ctx['dispatch_counters']
+    assert dispatch_counters.dtype == torch.int32 and dispatch_counters.is_contiguous()
+    assert dispatch_counters.numel() == 2 and dispatch_counters.device == hidden_sh.device
     if with_weights:
         assert route_weights_sk.dtype == torch.float32 and route_weights_sk.is_contiguous(), \
             "route_weights_sk must be contiguous fp32"
@@ -180,7 +182,6 @@ def launch_dispatch(
     primary_packed = ctx['primary_packed'] if build_dedup_map else plan.dst
     kmask = ctx['kmask'] if build_dedup_map else plan.dst
     kidx_to_loff = ctx['kidx_to_loff'] if build_dedup_map else plan.dst
-    builder_bar = ctx['builder_bar'] if build_dedup_map else plan.dst
 
     from moonep import _C
 
@@ -189,7 +190,7 @@ def launch_dispatch(
         hidden_sh, ctx['hidden_buf'], w_int, plan.dst, ctx['meta_buf'],
         plan.zero_fill_ranges, ctx['grid_sync_bar'],
         primary_packed, kmask, kidx_to_loff,
-        plan.dup_groups, plan.dup_loffs, plan.dup_counts, builder_bar,
+        plan.dup_groups, plan.dup_loffs, plan.dup_counts, dispatch_counters,
         H, R, S, K, 2 * epn, NvS, NvS_padded, meta_stride, SRC_INFO_OFF,
         num_sms, int(ctx['rank']), int(ctx['WEIGHTS_OFF']), int(ctx['ORDER_OFF']),
         int(ctx['BARRIER_OFF']),
