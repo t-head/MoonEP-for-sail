@@ -302,6 +302,7 @@ jobs:
           printf 'Case selection: `%s/%s/selection.json`\n' "$STAGE_ROOT" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Initialize cross-UID results directories
+        shell: bash
         run: |
           set -euo pipefail
           # Hardware workers create plan directories while the Actions collector

@@ -27,6 +27,8 @@ class DailyCasesTest(unittest.TestCase):
         initialize = workflow.index("Initialize cross-UID results directories")
         hardware = workflow.index("daily-hardware:")
         self.assertLess(initialize, hardware)
+        step = workflow[initialize:hardware]
+        self.assertIn("shell: bash", step)
         self.assertIn('mkdir -p "$RUN_ROOT/results/moonep-upload-ready"', workflow)
         self.assertIn('chmod 1777 "$RUN_ROOT" "$RUN_ROOT/results" "$RUN_ROOT/results/moonep-upload-ready"', workflow)
 
