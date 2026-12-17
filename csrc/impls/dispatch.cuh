@@ -5,7 +5,7 @@
 // Warp roles:
 //   [0, ZERO_WARP)   Fresh plans only: scatter weights in expert order and
 //                    build dup_groups / dup_loffs / dup_counts from src_info.
-//   ZERO_WARP        Clear padding in the local shard using zero_fill_ranges.
+//   Next PaddingWarps clear the local shard's padding via zero_fill_ranges.
 //   Remaining warps  Scatter token rows to peer slots. On plan reuse, also
 //                    scatter any requested weights.
 //
@@ -30,8 +30,8 @@ __device__ constexpr int MOONEP_INT32_MAX = 0x7FFFFFFF;
 
 template <int H, int R, int S, int K, int ZeroGroups, int NvS, int NvSPadded,
           int MetaStride, int SrcInfoOff, int NumSms, int DataWarps,
-          int DedupBuilderWarps, bool WithWeights, bool BuildDedupMap,
-          bool PdlTrigger>
+          int DedupBuilderWarps, int PaddingWarps, bool WithWeights,
+          bool BuildDedupMap, bool PdlTrigger>
 __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                               char* hidden_buf,              // bf16 [R*NvSPadded, H]
                               const int* route_weights,      // int32 view of fp32 [S, K]
@@ -50,6 +50,7 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
     constexpr int H_BYTES = H * 2;
     constexpr int ROW_I4 = H_BYTES / 16;   // H % 8 == 0 is asserted host-side
     constexpr int ZERO_WARP = BuildDedupMap ? DedupBuilderWarps : 0;
+    constexpr int FIRST_DATA_WARP = ZERO_WARP + PaddingWarps;
     constexpr int token_stride = NumSms * DataWarps;
     // On EP8, long bulk transfers amortize the atomic per row. Keep the
     // static grid stride for short sequences and the vectorized fallback.
@@ -69,8 +70,8 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
     const int num_threads = static_cast<int>(blockDim.x);
 
     // ================= data warps: row -> K destination scatters ============
-    if (warp > ZERO_WARP) {
-        const int data_warp = warp - ZERO_WARP - 1;
+    if (warp >= FIRST_DATA_WARP) {
+        const int data_warp = warp - FIRST_DATA_WARP;
         // Decode the K destination rows first, then read the source row once
         // and broadcast it to every destination (repeated reads otherwise hit L2).
         //
@@ -191,15 +192,17 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
         }
     }
 
-    // ================= zero warp: segment-padding zero-fill =================
-    if (warp == ZERO_WARP) {
-        // Padding lengths vary by expert. Stripe each range across CTAs so
+    // ================= padding warps: segment-padding zero-fill =================
+    if (warp >= ZERO_WARP && warp < FIRST_DATA_WARP) {
+        // Padding lengths vary by expert. Stripe each range across warps so
         // long ranges do not all land on one zero warp. Cap the fan-out to
         // bound repeated range reads. Each weight stripe spans a full warp.
-        constexpr int splits = NumSms < 16 ? NumSms : 16;
+        constexpr int padding_workers = NumSms * PaddingWarps;
+        constexpr int splits = padding_workers < 16 ? padding_workers : 16;
+        const int worker = (warp - ZERO_WARP) * NumSms + bidx;
         int4 z;
         z.x = 0; z.y = 0; z.z = 0; z.w = 0;
-        for (int part = bidx; part < ZeroGroups * splits; part += NumSms) {
+        for (int part = worker; part < ZeroGroups * splits; part += padding_workers) {
             const int g = part / splits;
             const int split = part % splits;
             const int pad_start = zero_fill_ranges[g * 2 + 0];
