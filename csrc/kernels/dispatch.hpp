@@ -14,15 +14,38 @@
 
 namespace moonep {
 
-// Must match moonep/constants.py DEDUP_BUILDER_WARPS.
+// Default matches DEDUP_BUILDER_WARPS in moonep/constants.py.
 inline constexpr int kDedupBuilderWarps = 4;
 // Data warps that stage + scatter token rows.
 inline constexpr int kDispatchDataWarps = 6;
+
+struct DispatchWarpConfig {
+    int data, builders, padding;
+};
+
+inline DispatchWarpConfig dispatch_warps(int H, int R, int S, int K,
+                                          int zero_groups, int num_sms) {
+    // Measured on M890P. At small grids use more warps per CTA for all
+    // three tasks so padding and dedup keep up with the peer writes.
+    // There are two padding ranges per local expert. Keep the 32-warp
+    // launch and the other tuned configurations specific to ppu_15.
+    if (R == 8 && S == 8192 && H == 3584 && K == 16 && zero_groups == 2 * (896 / 8) &&
+        (num_sms == 8 || num_sms == 10 || num_sms == 12) &&
+        jit::device_runtime->get_arch_pair() == std::pair{8, 9}) {
+        switch (num_sms) {
+            case 8:  return {20, 8, 4};
+            case 10: return {16, 8, 4};
+            case 12: return {12, 8, 3};
+        }
+    }
+    return {kDispatchDataWarps, kDedupBuilderWarps, 1};
+}
 
 class DispatchRuntime final : public jit::LaunchRuntime<DispatchRuntime> {
 public:
     struct Args {
         int H, R, S, K, zero_groups, NvS, NvS_padded, meta_stride, src_info_off, num_sms;
+        DispatchWarpConfig warps;
         bool with_weights, build_dedup_map, pdl_trigger;
 
         const char* hidden_sh;
@@ -52,11 +75,11 @@ public:
             "\n"
             "static void __instantiate_kernel() {\n"
             "    auto ptr = reinterpret_cast<void*>(\n"
-            "        &dispatch_impl<%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %s, %s, %s>);\n"
+            "        &dispatch_impl<%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %s, %s, %s>);\n"
             "}\n",
             args.H, args.R, args.S, args.K, args.zero_groups, args.NvS, args.NvS_padded,
             args.meta_stride, args.src_info_off, args.num_sms,
-            kDispatchDataWarps, kDedupBuilderWarps,
+            args.warps.data, args.warps.builders, args.warps.padding,
             args.with_weights ? "true" : "false",
             args.build_dedup_map ? "true" : "false",
             args.pdl_trigger ? "true" : "false");
@@ -92,9 +115,9 @@ inline void launch_dispatch(const void* hidden_sh, void* hidden_buf,
 
     pdl_trigger = false;
 
-    // Data warps + zero warp + optional dedup builder warps.
-    const int num_warps = kDispatchDataWarps + 1 +
-                          (build_dedup_map ? kDedupBuilderWarps : 0);
+    const auto warps = dispatch_warps(H, R, S, K, zero_groups, num_sms);
+    const int num_warps = warps.data + warps.padding + (build_dedup_map ? warps.builders : 0);
+    MOONEP_HOST_ASSERT(num_warps <= 32);
     const int num_threads = num_warps * 32;
     const int smem = 0;
 
@@ -102,6 +125,7 @@ inline void launch_dispatch(const void* hidden_sh, void* hidden_buf,
         .H = H, .R = R, .S = S, .K = K, .zero_groups = zero_groups,
         .NvS = NvS, .NvS_padded = NvS_padded, .meta_stride = meta_stride,
         .src_info_off = src_info_off, .num_sms = num_sms,
+        .warps = warps,
         .with_weights = with_weights, .build_dedup_map = build_dedup_map,
         .pdl_trigger = pdl_trigger,
         .hidden_sh = static_cast<const char*>(hidden_sh),
