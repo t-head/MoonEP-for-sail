@@ -1,0 +1,24 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "master",
+    "head_sha": "c02e1767c72b42bd44d98be1bd1d34043d058483",
+    "input_fingerprint": "7ab9889d3e47599b533501f4a9cdd036f6b4e0bbdeb6dc71bc989ce1e3d9ff81",
+    "omitted_patches": [],
+    "pr_number": 23,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "cpp-dispatch",
+        "cpp-api-runtime-jit"
+      ],
+      "reason": "Primary is cpp-dispatch: csrc/impls/dispatch.cuh rewrites dispatch send-path work partitioning (new data/padding/builder warp roles), adds dynamic row claiming via next-row counter for EP8 bulk paths, changes padding zero-fill striping, and resets the counter in-kernel; csrc/kernels/dispatch.hpp adds DispatchWarpConfig tuning by num_sms and wires new dispatch_counters into launch. moonep/dispatch.py and tests/test_dispatch.py are dispatch wrapper/test updates for saved-plan reuse and dynamic-tail behavior, including asserting counter reset. Secondary is cpp-api-runtime-jit because csrc/bindings.cu changes the C++ binding contract from builder_bar to dispatch_counters and adds TORCH_CHECK validation (must be two dedicated words, non-aliased with dst), which is API/runtime-surface validation beyond kernel internals."
+    },
+    "run_number": 18
+  },
+  "pending_run_id": 49980364807,
+  "reviewers": {
+    "cpp-api-runtime-jit": 335834228,
+    "cpp-dispatch": 335834228
+  }
+}
