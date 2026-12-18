@@ -82,7 +82,7 @@ def launch_combine(
     ensure_jit()
     _C.launch_combine_cxx(
         output_sh, sk_int, ctx['hidden_buf'], ctx['meta_buf'], dst,
-        ctx['grid_sync_bar'],
+        ctx['combine_counters'],
         H, R, S, K, NvS, NvS_padded, meta_stride, num_sms,
         int(ctx['rank']), int(ctx['WEIGHTS_OFF']), int(ctx['BARRIER_OFF']),
         with_weights, bool(pdl_launch),
