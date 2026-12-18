@@ -2,6 +2,9 @@ name: MoonEP Daily
 run-name: MoonEP Daily ${{ inputs.hardware_profile || 'full' }} (${{ github.ref_name }})
 
 on:
+  schedule:
+    # 19:00 Beijing time (UTC+8), every day.
+    - cron: '0 11 * * *'
   push:
     # Validation branches can run Daily before this workflow is on the default branch.
     branches: ['ci/moonep-hardware-*']
