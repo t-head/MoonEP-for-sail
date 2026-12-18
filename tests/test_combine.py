@@ -376,11 +376,12 @@ def test_combine_large_hidden_stride_identity(dist_env, case):
     assert_tensor_equal_all_ranks(f"{case.name} weights", gathered, weights, rank, R)
 
 
-def test_combine_paired_rows(dist_env):
+@pytest.mark.parametrize("num_sms", [8, 12, 16])
+def test_combine_small_grids(dist_env, num_sms):
     rank, R = dist_env
     case = KernelCase(
-        "e896_h3584_k16_s8192_8rank_16sm",
-        S=8192, K=16, epn=112, H=3584, num_sms=16,
+        f"e896_h3584_k16_s8192_8rank_{num_sms}sm",
+        S=8192, K=16, epn=112, H=3584, num_sms=num_sms,
         routing="biased", bias_ratio=1.0, min_R=8, max_R=8,
     )
     ctx = init_case(case, R)
@@ -388,10 +389,10 @@ def test_combine_paired_rows(dist_env):
         ctx, case, rank, R
     )
 
-    # Cover both paired loads and an unpaired last primary.
+    # Exercise odd and even primary counts with duplicate routes.
     slots = dst.view(case.S, case.K)
     odd = (slots >= 0).sum(dim=1) % 2
-    assert_all_ranks(0 < int(odd.sum().item()) < case.S, rank, R, "paired row coverage")
+    assert_all_ranks(0 < int(odd.sum().item()) < case.S, rank, R, f"{case.name} primary counts")
 
     # The prologue rounds each peer's subtotal to bf16 before combining.
     # A single hidden * K misses this rounding on skewed routes.
@@ -404,11 +405,11 @@ def test_combine_paired_rows(dist_env):
     ref = ref.to(torch.bfloat16)
 
     output, _ = _combine_full(ctx, case, plan, hidden_user)
-    assert_tensor_equal_all_ranks("paired rows hidden", output, ref, rank, R)
+    assert_tensor_equal_all_ranks(f"{case.name} hidden", output, ref, rank, R)
     ctx["combine_counters"][1].fill_(case.S)
     weighted, gathered = _combine_full(ctx, case, plan, hidden_user, weights_user)
-    assert_tensor_equal_all_ranks("paired rows weighted hidden", weighted, ref, rank, R)
-    assert_tensor_equal_all_ranks("paired rows weights", gathered, weights, rank, R)
+    assert_tensor_equal_all_ranks(f"{case.name} weighted hidden", weighted, ref, rank, R)
+    assert_tensor_equal_all_ranks(f"{case.name} weights", gathered, weights, rank, R)
 
 
 def test_combine_rejects_bad_inputs(dist_env):

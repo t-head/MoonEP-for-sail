@@ -175,15 +175,16 @@ inline void launch_combine(void* output, void* output_sk, const void* hidden,
         jit::device_runtime->get_arch_pair() == std::pair{8, 9} &&
         jit::get_env<int>("MOONEP_COMBINE_THREADS") <= 0 &&
         jit::get_env<int>("MOONEP_COMBINE_BULK_UNROLL") <= 0;
-    // At 16 SMs a warp can keep two whole source rows in flight
-    // with 512 threads. Wider CTAs exceed the register budget.
+    // At 8 and 12 SMs, load half a row from up to eight peers per warp.
+    // At 16 SMs, load two whole rows. Both schedules need 512 threads
+    // per CTA to stay within the register budget.
+    const bool half_row = dynamic_rows && (num_sms == 8 || num_sms == 12);
     const bool full_row = dynamic_rows && (num_sms == 16 || num_sms >= 24);
-    // Pull all 14 chunks together on large grids. Limit concurrent
-    // readers on skewed routes: 16, 14 and 11 warps per CTA at 24, 32
-    // and 39 SMs. Other small grids keep the default 32 warps.
-    const int num_threads = full_row ? 32 * std::min(16, 448 / num_sms)
-                                     : combine_num_threads(H, ppu_bulk);
-    const int bulk_u = full_row ? 14 : combine_bulk_unroll(R);
+    // Limit concurrent readers on skewed routes to 16, 14 and 11 warps
+    // per CTA at 24, 32 and 39 SMs. Other small grids keep 32 warps.
+    const int num_threads = (half_row || full_row)
+        ? 32 * std::min(16, 448 / num_sms) : combine_num_threads(H, ppu_bulk);
+    const int bulk_u = half_row ? 7 : (full_row ? 14 : combine_bulk_unroll(R));
     // Only the staging paths split H across threads (H_PER_THR); the bulk path
     // deals 512 B chunks to warps and does not care.
     if (not ppu_bulk)
