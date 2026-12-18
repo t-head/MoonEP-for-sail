@@ -2,6 +2,11 @@ name: MoonEP Checkin
 
 on:
   push:
+    paths-ignore:
+      - '.github/workflows/moonep-daily.yml'
+      - '.github/xtest/*daily*'
+      - '.github/xtest/HARDWARE_PROFILES.md'
+      - '.github/xtest/test_lists/**'
   workflow_dispatch:
     inputs:
       pull_request_number:

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "family": "oam810e-single",
+  "provenance": {
+    "source_revision": "f420a314e741b08dabd68427e728076ea85beca9",
+    "source_csv": "csv/perf/perf_810E_single_node_plan.csv",
+    "source_case_count": 3
+  },
+  "explicit_cases": [
+    {
+      "id": "perf-perf_810E-single_node-2b8cc8c8e45896ea",
+      "name": "test_ppu_benchcomm_810E_experts896_hiddensize3584_ranks16_nodes1_topk16_ratio1p0_sms39",
+      "nodes": 1,
+      "processes_per_node": 16,
+      "check": "exit_code",
+      "cmd": "torchrun --nnodes=1 --node_rank=0 --nproc_per_node=16 --master_port 34567 -m benchmarks.bench_comm --ep 16 --experts 896 --hidden 3584 --topk 16 --unbalance-ratio 1.0 --num-sms 39 --warmup 20",
+      "source_case": "test/cases/perf/perf_810E/single_node/test_case_MoonEP_benchcomm_810E_experts896_hiddensize3584_ranks16_nodes1_topk16_ratio1p0_sms39.py"
+    },
+    {
+      "id": "perf-perf_810E-single_node-dfa811cabe86aa39",
+      "name": "test_ppu_benchcomm_810E_experts896_hiddensize3584_ranks8_nodes1_topk16_ratio1p0",
+      "nodes": 1,
+      "processes_per_node": 8,
+      "check": "exit_code",
+      "cmd": "torchrun --nproc_per_node=8 -m benchmarks.bench_comm --ep 8 --experts 896 --hidden 3584 --topk 16 --unbalance-ratio 1.0",
+      "source_case": "test/cases/perf/perf_810E/single_node/test_case_MoonEP_benchcomm_810E_experts896_hiddensize3584_ranks8_nodes1_topk16_ratio1p0.py"
+    },
+    {
+      "id": "perf-perf_810E-single_node-90c3f009e6bbffa9",
+      "name": "test_ppu_MoonEP_810E_fun_test",
+      "nodes": 1,
+      "processes_per_node": 8,
+      "check": "exit_code",
+      "cmd": "python tests/run_all_tests.py",
+      "source_case": "test/cases/perf/perf_810E/single_node/test_case_MoonEP_fun_test_810E.py"
+    }
+  ]
+}
