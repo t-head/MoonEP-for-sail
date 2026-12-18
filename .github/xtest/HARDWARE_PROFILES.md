@@ -1,7 +1,9 @@
 # MoonEP Daily hardware profiles
 
 **Actions → MoonEP Daily → Run workflow** runs all five plans (`full`) or
-one selected topology. Before this workflow reaches the default branch, pushes
+one selected topology. After merge to the default branch, the schedule runs
+`full` every day at 19:00 Beijing time (11:00 UTC). Before this workflow reaches
+the default branch, pushes
 that change Daily files on `ci/moonep-hardware-*` branches trigger `full`.
 The separate MoonEP Checkin workflow does not run for changes limited to Daily
 files. Daily builds and smoke-tests its own SAIL wheel with the check-in recipe;
