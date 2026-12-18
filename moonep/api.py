@@ -152,7 +152,7 @@ def _log_context_buffer_size(ctx: dict) -> None:
             'group_tokens',
             'z',
             'local_hist',
-            'grid_sync_bar',
+            'combine_counters',
             'primary_packed',
             'kmask',
             'kidx_to_loff',
@@ -347,10 +347,10 @@ def _create_context(
     group_tokens = torch.empty(R, dtype=torch.int32, device=dev)
     z = torch.empty(R * R, dtype=torch.int32, device=dev)
     local_hist = torch.empty(E * num_vblocks, dtype=torch.int32, device=dev)
-    # Global arrive counter (1 int32) for the software grid barrier. Self-resetting
-    # (sentinel-bit flip), allocated once and shared by planning/dispatch/
-    # combine/inter_rank, with no per-launch zeroing needed.
-    grid_sync_bar = torch.zeros(1, dtype=torch.int32, device=dev)
+    # The first word is the self-resetting grid barrier shared by all
+    # kernels. Combine also needs a local row counter for peer reads.
+    combine_counters = torch.zeros(2, dtype=torch.int32, device=dev)
+    grid_sync_bar = combine_counters[:1]
     # Dispatch builder scratch for fresh planning. ``kidx_to_loff`` maps each
     # (source rank, token, topk index) key to the local NvS slot used later when
     # expanding duplicate groups.
@@ -391,6 +391,7 @@ def _create_context(
         'z': z,
         'local_hist': local_hist,
         'grid_sync_bar': grid_sync_bar,
+        'combine_counters': combine_counters,
         'primary_packed': primary_packed,
         'kmask': kmask,
         'kidx_to_loff': kidx_to_loff,
@@ -521,6 +522,7 @@ class Buffer:
             'z',
             'local_hist',
             'grid_sync_bar',
+            'combine_counters',
             'primary_packed',
             'kmask',
             'kidx_to_loff',

@@ -10,6 +10,7 @@ import torch
 from moonep.inter_rank_sync import launch_inter_rank_sync
 from tests.kernel_test_utils import (
     KernelCase,
+    assert_all_ranks,
     assert_close_all_ranks,
     assert_tensor_equal_all_ranks,
     assert_ulp_all_ranks,
@@ -359,13 +360,55 @@ def test_buffer_combine_async_gathers_weights(dist_env):
 def test_combine_large_hidden_stride_identity(dist_env, case):
     rank, R = dist_env
     ctx = init_case(case, R)
-    hidden, _weights, _dst, _cu, _expert_ids, plan, hidden_user, _weights_user = _dispatch_inputs(
+    hidden, weights, _dst, _cu, _expert_ids, plan, hidden_user, weights_user = _dispatch_inputs(
         ctx, case, rank, R
     )
 
     output, _ = _combine_full(ctx, case, plan, hidden_user)
     ref = (hidden.float() * case.K).to(torch.bfloat16)
     assert_close_all_ranks(f"{case.name} combine", output, ref, rank, R)
+
+    # Poison the row counter before plan reuse. Weighted EP8 launches
+    # have fewer data warps and still need to write every row and weight.
+    ctx["combine_counters"][1].fill_(case.S)
+    weighted, gathered = _combine_full(ctx, case, plan, hidden_user, weights_user)
+    assert_tensor_equal_all_ranks(f"{case.name} hidden", weighted, output, rank, R)
+    assert_tensor_equal_all_ranks(f"{case.name} weights", gathered, weights, rank, R)
+
+
+def test_combine_paired_rows(dist_env):
+    rank, R = dist_env
+    case = KernelCase(
+        "e896_h3584_k16_s8192_8rank_16sm",
+        S=8192, K=16, epn=112, H=3584, num_sms=16,
+        routing="biased", bias_ratio=1.0, min_R=8, max_R=8,
+    )
+    ctx = init_case(case, R)
+    hidden, weights, dst, _cu, _expert_ids, plan, hidden_user, weights_user = _dispatch_inputs(
+        ctx, case, rank, R
+    )
+
+    # Cover both paired loads and an unpaired last primary.
+    slots = dst.view(case.S, case.K)
+    odd = (slots >= 0).sum(dim=1) % 2
+    assert_all_ranks(0 < int(odd.sum().item()) < case.S, rank, R, "paired row coverage")
+
+    # The prologue rounds each peer's subtotal to bf16 before combining.
+    # A single hidden * K misses this rounding on skewed routes.
+    peers = torch.where(slots < 0, -slots - 1, slots) // int(ctx["NvS"])
+    x = hidden.float()
+    ref = torch.zeros_like(x)
+    for peer in range(R):
+        count = (peers == peer).sum(dim=1, keepdim=True)
+        ref += (x * count).to(torch.bfloat16).float()
+    ref = ref.to(torch.bfloat16)
+
+    output, _ = _combine_full(ctx, case, plan, hidden_user)
+    assert_tensor_equal_all_ranks("paired rows hidden", output, ref, rank, R)
+    ctx["combine_counters"][1].fill_(case.S)
+    weighted, gathered = _combine_full(ctx, case, plan, hidden_user, weights_user)
+    assert_tensor_equal_all_ranks("paired rows weighted hidden", weighted, ref, rank, R)
+    assert_tensor_equal_all_ranks("paired rows weights", gathered, weights, rank, R)
 
 
 def test_combine_rejects_bad_inputs(dist_env):

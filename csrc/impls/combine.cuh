@@ -29,24 +29,95 @@
 
 namespace moonep {
 
+#ifdef MOONEP_HAS_PPU_BULK
+// EP8 at 16 SMs needs two source rows in flight per warp. Keep this path
+// separate so that the 1024-thread kernels stay within their register budget.
+template <int H, int K, int NvS, int NvSPadded, int BulkU>
+__device__ __forceinline__ void combine_paired_rows(float (&acc)[BulkU][8],
+                                                    const __ppu_bfloat16* hidden,
+                                                    const int* dst, int rank) {
+    static_assert(K <= 32 && H == BulkU * (MOONEP_BULK_BYTES / 2));
+    const int lane = threadIdx.x & 31;
+    const int dv = lane < K ? dst[lane] : -1;
+    unsigned mask = __ballot_sync(0xffffffffu, dv >= 0);
+
+    // Encode locality in the sign bit so one shuffle gives
+    // every lane the padded row and the correct load type.
+    static_assert(NvSPadded <= 0x7fffffff / 8);
+    const int peer = dv / NvS;
+    const int row_id = dv + peer * (NvSPadded - NvS);
+    const int code = peer == rank ? ~row_id : row_id;
+
+    // Consume primary slots in ascending k order and issue both
+    // groups of reads before using the first result.
+    auto load_next = [&](uint4* v) {
+        const int src_id = __shfl_sync(0xffffffffu, code, __ffs(mask) - 1);
+        mask &= mask - 1;
+        const long long row = src_id < 0 ? ~src_id : src_id;
+        #pragma unroll
+        for (int u = 0; u < BulkU; ++u) {
+            const void* src = hidden + row * H + u * (MOONEP_BULK_BYTES / 2);
+            if (src_id >= 0)
+                bulk_load_remote(v[u], src);
+            else
+                bulk_load(v[u], src);
+        }
+    };
+
+    auto accumulate = [&](const uint4* v) {
+        #pragma unroll
+        for (int u = 0; u < BulkU; ++u) {
+            const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&v[u]);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = ppu_bfloat1622float2(pairs[e]);
+                acc[u][2 * e] += f.x;
+                acc[u][2 * e + 1] += f.y;
+            }
+        }
+    };
+
+    while (mask) {
+        uint4 first[BulkU], second[BulkU];
+        load_next(first);
+        const bool paired = mask != 0;
+        if (paired)
+            load_next(second);
+        accumulate(first);
+        if (paired)
+            accumulate(second);
+    }
+}
+#endif
+
 template <int H, int R, int S, int K, int NvS, int NvSPadded, int MetaStride,
           int NumSms, int NumThreads, int Stages, bool WithWeights, bool PdlLaunch,
-          int BulkU = 1>
+          int BulkU = 1, bool DynamicRows = false>
 __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
                              int* output_sk,                  // int32 view of fp32 [S, K]
                              const __ppu_bfloat16* hidden,     // bf16 [R*NvSPadded, H]
                              int* meta,                       // int32 [R*MetaStride]
                              const int* dst,                  // int32 [S*K]
-                             int* bar,                        // int32 [1] grid barrier
+                             int* bar,                        // int32 [2] grid barrier, next row
                              int rank, int weights_off, int barrier_off) {
     constexpr int H_PER_THR = H / NumThreads;
     constexpr int H_BYTES = H * static_cast<int>(sizeof(__ppu_bfloat16));
+    constexpr bool PAIR_ROWS = DynamicRows && NumSms == 16 && BulkU == 14;
+    // With a full 14-chunk row in flight, reserve two warps to gather
+    // weights concurrently. The remaining warps pull hidden rows.
+    constexpr int WEIGHT_WARPS = DynamicRows && WithWeights && BulkU == 14 ? 2 : 0;
     const int tid = static_cast<int>(threadIdx.x);
 
     // smem: Stages row buffers for the cp.async pipeline.
     extern __shared__ __align__(16) char smem_raw[];
     __ppu_bfloat16* stage_base = reinterpret_cast<__ppu_bfloat16*>(smem_raw);
 
+    // Reuse the entry barrier to publish a fresh local ticket counter on
+    // every launch, including graph replay. No extra grid sync is needed.
+    if constexpr (DynamicRows) {
+        if (blockIdx.x == 0 && tid == 0)
+            bar[1] = 0;
+    }
     // Entry barrier: every peer rank's combine staging is visible to us.
     cross_rank_barrier(meta, MetaStride, barrier_off, rank, R,
                        bar, NumSms, NumThreads, tid);
@@ -67,9 +138,8 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
         // The loop nest is what makes that affordable. A warp owns whole tokens
         // and unrolls over the row's 512 B chunks, with k *outside* the unroll:
         // for each k it issues BulkU loads, folds them into BulkU accumulators,
-        // and moves on. In flight is BulkU, and the register cost is BulkU uint4
-        // plus BulkU fp32 octets -- not BulkU*K uint4, which is what a k-inside
-        // unroll would need and what made a wider window spill.
+        // and moves on. PAIR_ROWS issues two such groups of loads before
+        // the first use. Both share the same BulkU fp32 accumulators.
         //
         // No de-interleave anywhere: a bulk op deals a chunk's 128 ints to lanes
         // stride-32 (lane L holds ints L, 32+L, 64+L, 96+L), and load and store
@@ -84,8 +154,10 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
         // Every other R/BulkU combination keeps the original one-warp-per-token
         // schedule, including an explicitly forced BulkU=2 at smaller EP sizes.
         constexpr int WARPS_PER_TOKEN = (R == 64 and BulkU == 2) ? 8 : 1;
-        static_assert(NWARPS % WARPS_PER_TOKEN == 0);
-        constexpr int TOKEN_GROUPS = NWARPS / WARPS_PER_TOKEN;
+        static_assert(NWARPS > WEIGHT_WARPS);
+        static_assert((NWARPS - WEIGHT_WARPS) % WARPS_PER_TOKEN == 0);
+        static_assert(!DynamicRows || WARPS_PER_TOKEN == 1);
+        constexpr int TOKEN_GROUPS = (NWARPS - WEIGHT_WARPS) / WARPS_PER_TOKEN;
         const int token_group = warp / WARPS_PER_TOKEN;
         const int chunk_warp = warp % WARPS_PER_TOKEN;
 
@@ -95,7 +167,17 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
         // to the original schedule. At BulkU=2/H=3584, eight warps fully expose
         // the seven chunk windows (one warp is idle), at the cost of reducing
         // concurrently active tokens from 32 to 4.
-        for (int s = s_beg + token_group; s < s_end; s += TOKEN_GROUPS) {
+        // Assign one row per data warp up front. Peer reads finish at
+        // different times, so let each free warp claim its next whole row.
+        // Keep the static increment in the loop header. Moving it into
+        // the body increases register pressure at H=7168 on M890P.
+        const int start = DynamicRows ? static_cast<int>(blockIdx.x) * TOKEN_GROUPS : s_beg;
+        const int end = DynamicRows ? S : s_end;
+        for (int s = start + token_group; s < end; s += DynamicRows ? 0 : TOKEN_GROUPS) {
+            if constexpr (WEIGHT_WARPS > 0) {
+                if (token_group >= TOKEN_GROUPS)
+                    break;
+            }
             const int sK = s * K;
             for (int c0 = chunk_warp * BulkU; c0 < NCHUNK;
                  c0 += WARPS_PER_TOKEN * BulkU) {
@@ -106,39 +188,43 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
                     for (int e = 0; e < 8; ++e)
                         acc[u][e] = 0.0f;
 
-                for (int k = 0; k < K; ++k) {
-                    const int dv = dst[sK + k];
-                    if (dv < 0)
-                        continue;
-                    const int drank = dv / NvS;
-                    const long long srow = static_cast<long long>(drank) * NvSPadded
-                                           + (dv - drank * NvS);
-                    const __ppu_bfloat16* row = hidden + srow * H;
-                    const bool remote = drank != rank;
+                if constexpr (PAIR_ROWS) {
+                    combine_paired_rows<H, K, NvS, NvSPadded, BulkU>(acc, hidden, dst + sK, rank);
+                } else {
+                    for (int k = 0; k < K; ++k) {
+                        const int dv = dst[sK + k];
+                        if (dv < 0)
+                            continue;
+                        const int drank = dv / NvS;
+                        const long long srow = static_cast<long long>(drank) * NvSPadded
+                                               + (dv - drank * NvS);
+                        const __ppu_bfloat16* row = hidden + srow * H;
+                        const bool remote = drank != rank;
 
-                    uint4 v[BulkU];
-                    #pragma unroll
-                    for (int u = 0; u < BulkU; ++u) {
-                        const int c = c0 + u;
-                        if (c >= NCHUNK)
-                            break;
-                        const void* g = row + static_cast<long long>(c) * CHUNK_BF16;
-                        if (remote)
-                            bulk_load_remote(v[u], g);
-                        else
-                            bulk_load(v[u], g);
-                    }
-                    #pragma unroll
-                    for (int u = 0; u < BulkU; ++u) {
-                        if (c0 + u >= NCHUNK)
-                            break;
-                        const unsigned* w = reinterpret_cast<const unsigned*>(&v[u]);
+                        uint4 v[BulkU];
                         #pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            const float2 f = ppu_bfloat1622float2(
-                                *reinterpret_cast<const __ppu_bfloat162*>(&w[e]));
-                            acc[u][2 * e] += f.x;
-                            acc[u][2 * e + 1] += f.y;
+                        for (int u = 0; u < BulkU; ++u) {
+                            const int c = c0 + u;
+                            if (c >= NCHUNK)
+                                break;
+                            const void* g = row + static_cast<long long>(c) * CHUNK_BF16;
+                            if (remote)
+                                bulk_load_remote(v[u], g);
+                            else
+                                bulk_load(v[u], g);
+                        }
+                        #pragma unroll
+                        for (int u = 0; u < BulkU; ++u) {
+                            if (c0 + u >= NCHUNK)
+                                break;
+                            const unsigned* w = reinterpret_cast<const unsigned*>(&v[u]);
+                            #pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                const float2 f = ppu_bfloat1622float2(
+                                    *reinterpret_cast<const __ppu_bfloat162*>(&w[e]));
+                                acc[u][2 * e] += f.x;
+                                acc[u][2 * e + 1] += f.y;
+                            }
                         }
                     }
                 }
@@ -159,6 +245,10 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
                     bulk_store_local(output + static_cast<long long>(s) * H
                                      + static_cast<long long>(c) * CHUNK_BF16, o);
                 }
+            }
+            if constexpr (DynamicRows) {
+                const int ticket = (tid & 31) == 0 ? atom_add_relaxed_gpu_s32(bar + 1, 1) : 0;
+                s = NumSms * TOKEN_GROUPS + __shfl_sync(0xffffffff, ticket, 0);
             }
         }
     } else
@@ -251,10 +341,12 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
     }
 
     // Weight gather (bwd only): decode the raw slot, including duplicates.
-    if (WithWeights) {
+    constexpr int weight_threads = WEIGHT_WARPS ? WEIGHT_WARPS * 32 : NumThreads;
+    const int weight_tid = tid - (NumThreads - weight_threads);
+    if (WithWeights && weight_tid >= 0) {
         const int sk_beg = s_beg * K;
         const int sk_end = s_end * K;
-        for (int sk = sk_beg + tid; sk < sk_end; sk += NumThreads) {
+        for (int sk = sk_beg + weight_tid; sk < sk_end; sk += weight_threads) {
             int raw = dst[sk];
             if (raw < 0)
                 raw = -raw - 1;

@@ -3,10 +3,10 @@
 // MoonEP combine + combine-prologue host launchers (C++ port of the host sides
 // of moonep/combine.py and moonep/combine_prologue.py).
 //
-// Both use 128 threads so the fp32 accumulator register layout matches the CuTe
-// DSL's ACC warps (idx = j*128 + tid), keeping the accumulation order — and thus
-// the numerics — identical.
+// The PPU bulk path varies CTA width without changing the order of the
+// fp32 additions for any output element.
 
+#include <algorithm>
 #include <hggc.h>
 
 #include "../jit/launch_runtime.hpp"
@@ -38,7 +38,7 @@ public:
     struct Args {
         int H, R, S, K, NvS, NvS_padded, meta_stride, num_sms;
         int num_threads, stages, bulk_u;
-        bool with_weights, pdl_launch;
+        bool with_weights, pdl_launch, dynamic_rows;
 
         void* output;
         int* output_sk;
@@ -59,12 +59,13 @@ public:
             "\n"
             "static void __instantiate_kernel() {\n"
             "    auto ptr = reinterpret_cast<void*>(\n"
-            "        &combine_impl<%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %s, %s, %d>);\n"
+            "        &combine_impl<%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %s, %s, %d, %s>);\n"
             "}\n",
             args.H, args.R, args.S, args.K, args.NvS, args.NvS_padded,
             args.meta_stride, args.num_sms, args.num_threads, args.stages,
             args.with_weights ? "true" : "false",
-            args.pdl_launch ? "true" : "false", args.bulk_u);
+            args.pdl_launch ? "true" : "false", args.bulk_u,
+            args.dynamic_rows ? "true" : "false");
     }
 
     static void launch_impl(const jit::KernelHandle& kernel,
@@ -160,14 +161,29 @@ inline void launch_combine(void* output, void* output_sk, const void* hidden,
     pdl_launch = false;
 
     const int stages = combine_stages(H);
-    const int bulk_u = combine_bulk_unroll(R);
 
     // The PPU bulk path accumulates in registers and never touches the staging
     // buffers, so asking for them would cap residency for nothing: 86 KB at
     // H=3584 leaves ~3 CTAs per SM, and this path's whole defence against the
     // remote load latency is having many warps resident. Request none.
     const bool ppu_bulk = jit::Toolchain::is_ppu and (H * 2) % 512 == 0;
-    const int num_threads = combine_num_threads(H, ppu_bulk);
+    // The EP8 schedule was measured on M890P. Preserve the original
+    // static schedule if either of the manual tuning knobs is set.
+    const bool dynamic_rows =
+        ppu_bulk && R == 8 && S == 8192 && H == 3584 && K == 16 &&
+        num_sms >= 8 && num_sms <= 39 &&
+        jit::device_runtime->get_arch_pair() == std::pair{8, 9} &&
+        jit::get_env<int>("MOONEP_COMBINE_THREADS") <= 0 &&
+        jit::get_env<int>("MOONEP_COMBINE_BULK_UNROLL") <= 0;
+    // At 16 SMs a warp can keep two whole source rows in flight
+    // with 512 threads. Wider CTAs exceed the register budget.
+    const bool full_row = dynamic_rows && (num_sms == 16 || num_sms >= 24);
+    // Pull all 14 chunks together on large grids. Limit concurrent
+    // readers on skewed routes: 16, 14 and 11 warps per CTA at 24, 32
+    // and 39 SMs. Other small grids keep the default 32 warps.
+    const int num_threads = full_row ? 32 * std::min(16, 448 / num_sms)
+                                     : combine_num_threads(H, ppu_bulk);
+    const int bulk_u = full_row ? 14 : combine_bulk_unroll(R);
     // Only the staging paths split H across threads (H_PER_THR); the bulk path
     // deals 512 B chunks to warps and does not care.
     if (not ppu_bulk)
@@ -179,7 +195,7 @@ inline void launch_combine(void* output, void* output_sk, const void* hidden,
         .H = H, .R = R, .S = S, .K = K, .NvS = NvS, .NvS_padded = NvS_padded,
         .meta_stride = meta_stride, .num_sms = num_sms,
         .num_threads = num_threads, .stages = stages, .bulk_u = bulk_u,
-        .with_weights = with_weights, .pdl_launch = pdl_launch,
+        .with_weights = with_weights, .pdl_launch = pdl_launch, .dynamic_rows = dynamic_rows,
         .output = output,
         .output_sk = static_cast<int*>(output_sk),
         .hidden = hidden,
