@@ -103,6 +103,24 @@ DISPATCH_CASES = [
     ),
 ]
 
+# Pin the benchmark shape to eight ranks so 112 experts per rank gives 896.
+EP8_DISPATCH_CASE = KernelCase(
+    "e896_h3584_k16_s8192_8rank",
+    S=8192,
+    K=16,
+    epn=112,
+    H=3584,
+    num_sms=32,
+    min_R=8,
+    max_R=8,
+)
+
+# On ppu_15 these grids use 4, 4 and 3 padding warps per CTA, respectively.
+SMALL_GRID_DISPATCH_CASES = [
+    replace(EP8_DISPATCH_CASE, name=f"{EP8_DISPATCH_CASE.name}_{sms}sm", num_sms=sms)
+    for sms in (8, 10, 12)
+]
+
 ZERO_FILL_CASES = [
     # Each active segment has more than a warp of padding and a partial tail.
     KernelCase(
@@ -136,6 +154,7 @@ ZERO_FILL_CASES = [
         routing="all_remote",
         min_R=2,
     ),
+    *SMALL_GRID_DISPATCH_CASES,
 ]
 
 SAVED_PLAN_CASES = [
@@ -164,6 +183,7 @@ SAVED_PLAN_CASES = [
         min_R=8,
         max_R=8,
     ),
+    *SMALL_GRID_DISPATCH_CASES,
 ]
 
 LARGE_DISPATCH_CASES = [
@@ -175,23 +195,8 @@ LARGE_DISPATCH_CASES = [
         H=7168,
         num_sms=32,
     ),
-    # The shape the ZW-M890P numbers are quoted at: E = 896 experts over 8
-    # ranks, so 112 per rank. `epn` is per-rank, hence E only comes out at 896
-    # for R=8 and the case is pinned there -- on any other world size it would
-    # be measuring a different model.
-    *[
-        KernelCase(
-            "e896_h3584_k16_s8192_8rank" if sms == 32 else f"e896_h3584_k16_s8192_8rank_{sms}sm",
-            S=8192,
-            K=16,
-            epn=112,
-            H=3584,
-            num_sms=sms,
-            min_R=8,
-            max_R=8,
-        )
-        for sms in (32, 8, 10, 12)
-    ],
+    EP8_DISPATCH_CASE,
+    *SMALL_GRID_DISPATCH_CASES,
 ]
 
 
