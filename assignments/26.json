@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "master",
+    "head_sha": "0e1b3d888478fcbcf123530b1f2594889dd56ab0",
+    "input_fingerprint": "fbcd6142582e4e6d466043002a9e74b151722ef2371bd355cc3d5b36cac5ae17",
+    "omitted_patches": [],
+    "pr_number": 26,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "Changed `.github/workflows/checkin.yml` in the M890P checkin job, replacing `PIP_INDEX_URL` for `python -m pip install pytest` from an internal Artifactory URL to `https://mirrors.aliyun.com/pypi/simple/`. This is a checkin pipeline environment/setup behavior change under `.github/workflows/checkin.yml`, which maps directly to the CI/CD module."
+    },
+    "run_number": 24
+  },
+  "pending_run_id": 50781899058,
+  "reviewers": {
+    "ci": 333302477
+  }
+}
