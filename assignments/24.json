@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "master",
+    "head_sha": "86746fe32972f338e6fd1c0bdd197e74c418fa00",
+    "input_fingerprint": "ef4f07b9ef4631efc7e5475e41f574f2e2eaaee829294580e4b2e1ee47996d86",
+    "omitted_patches": [],
+    "pr_number": 24,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "Changed `.github/workflows/checkin.yml` in the checkin pipeline: the M890P hardware setup step updates `PIP_INDEX_URL` from an internal Artifactory URL to `https://mirrors.aliyun.com/pypi/simple/` before `python -m pip install pytest`. This is a CI workflow behavior change (dependency installation source in checkin), with no evidence of runtime/kernel/API module changes."
+    },
+    "run_number": 22
+  },
+  "pending_run_id": 50779647023,
+  "reviewers": {
+    "ci": 340459893
+  }
+}
