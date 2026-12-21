@@ -400,7 +400,7 @@ jobs:
               source "${PPU_HOME}/sailSHMEM/envsetup.sh"
             fi
             test -f "${PCCL_HOME}/lib/libpccl.so"
-            export PIP_INDEX_URL=https://art-pub.eng.t-head.cn/artifactory/api/pypi/ptgai-pypi/simple
+            export PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
             python -m pip install pytest
             cd output/test-artifact
             sha256sum -c SHA256SUMS
