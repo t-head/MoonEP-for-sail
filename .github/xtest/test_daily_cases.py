@@ -30,6 +30,25 @@ class DailyCasesTest(unittest.TestCase):
         self.assertIn('mkdir -p "$RUN_ROOT/results/moonep-upload-ready"', workflow)
         self.assertIn('chmod 1777 "$RUN_ROOT" "$RUN_ROOT/results" "$RUN_ROOT/results/moonep-upload-ready"', workflow)
 
+    def test_daily_storage_uses_the_runner_mount_and_explicit_worker_attempt_mount(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows" / "moonep-daily.yml").read_text(encoding="utf-8")
+        attempt = "${{ github.run_id }}-${{ github.run_attempt }}"
+        runner = f"/wl_nas/github/comm/{attempt}"
+        worker = f"/mnt/wl_nas/github/comm/{attempt}"
+        stage, hardware = workflow.split("  daily-hardware:\n", 1)
+        self.assertNotIn("/wl_nas/devops/", workflow)
+        self.assertIn(f"STAGE_ROOT: {runner}/cache/case-groups", stage)
+        self.assertIn(f"SELECTION_DIR: {runner}/cache/case-groups/", hardware)
+        self.assertIn(f"RESULT_NAS_ROOT: {runner}/results/moonep-", hardware)
+        self.assertIn(f"UPLOAD_NAS_ROOT: {runner}/results/moonep-upload-ready", hardware)
+        self.assertLess(stage.index("mountpoint -q /wl_nas"), stage.index("Publish content-addressed case selection"))
+        self.assertLess(hardware.index("mountpoint -q /wl_nas"), hardware.index("Run JSON hardware cases"))
+        self.assertIn(f"{runner}:{worker}:rw", hardware)
+        self.assertIn(f"run_root='{worker}'", hardware)
+        self.assertLess(hardware.index('mountpoint -q "$run_root"'), hardware.index("setup_daily_worker.sh"))
+        self.assertIn(f"--selection-dir '{worker}/cache/case-groups/", hardware)
+        self.assertIn(f"--output '{worker}/results/moonep-", hardware)
+
     def test_full_and_individual_matrices(self):
         expected = [(0, 8, 2), (2, 8, 1), (4, 8, 1), (8, 8, 1), (0, 16, 3)]
         entries = matrix("full")["include"]

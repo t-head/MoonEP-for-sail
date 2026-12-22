@@ -24,8 +24,13 @@ functional suite on one node.
 
 ## NAS output
 
-All paths are under `/wl_nas/devops/<run_id>-<run_attempt>/` on the runner and
-`/mnt/wl_nas/devops/<run_id>-<run_attempt>/` in worker pods:
+All paths are under `/wl_nas/github/comm/<run_id>-<run_attempt>/` on the CPU
+runner and `/mnt/wl_nas/github/comm/<run_id>-<run_attempt>/` in worker pods.
+The runner uses its platform-provided `/wl_nas` mount and creates the attempt
+folder before staging. `cluster-run` explicitly mounts only that attempt folder
+read-write in each worker. The runner and workers check their mounts before use.
+
+The layout within each attempt is unchanged:
 
 - `cache/case-groups/<groups_sha256>/selection.json`: published atomically by
   `stage-selection` after building and smoke-testing the wheel, before allocating
@@ -50,6 +55,7 @@ Use separate, non-nested roots for PCCL v2 NAS binding:
 - Groups template: `{run_id}-{run_attempt}/cache/case-groups/{groups_sha256}`
 - Results template: `{run_id}-{run_attempt}/results`
 
+Downstream NAS readers need to use the new `github/comm` root for this workflow.
 This layout applies to new attempts; it does not move historical output. Use
 **Re-run all jobs** for a new attempt, so it builds and stages the new attempt's
 selection before hardware jobs start.

@@ -279,14 +279,24 @@ jobs:
       MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
       HARDWARE_PROFILE: ${{ needs.prepare.outputs.hardware_profile }}
       BUILD_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
-      RUN_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}
-      STAGE_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups
+      RUN_ROOT: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}
+      STAGE_ROOT: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
           path: MoonEP
           persist-credentials: false
+
+      - name: Initialize the run-owned NAS directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! mountpoint -q /wl_nas || [[ ! -d /wl_nas/github/comm || ! -w /wl_nas/github/comm ]]; then
+            echo "::error::The CPU runner requires a writable github/comm directory on its /wl_nas mount"
+            exit 1
+          fi
+          mkdir -p "$RUN_ROOT"
 
       - name: Publish content-addressed case selection
         id: selection
@@ -330,12 +340,12 @@ jobs:
       HARDWARE_PROFILE: ${{ needs.prepare.outputs.hardware_profile }}
       BUILD_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
       GROUPS_SHA256: ${{ needs.stage-selection.outputs.groups_sha256 }}
-      SELECTION_DIR: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups/${{ needs.stage-selection.outputs.groups_sha256 }}
+      SELECTION_DIR: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups/${{ needs.stage-selection.outputs.groups_sha256 }}
       EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
       BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
       MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
-      RESULT_NAS_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-${{ matrix.plan }}
-      UPLOAD_NAS_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-upload-ready
+      RESULT_NAS_ROOT: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-${{ matrix.plan }}
+      UPLOAD_NAS_ROOT: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-upload-ready
     steps:
       - name: Ensure Python is available in the job container
         run: |
@@ -359,6 +369,14 @@ jobs:
           name: moonep-sail-ubuntu2404-py312
           path: output/test-artifact
 
+      - name: Verify the run-owned NAS directory before allocation
+        run: |
+          set -euo pipefail
+          if ! mountpoint -q /wl_nas || [[ ! -r "$SELECTION_DIR/selection.json" || ! -w "$UPLOAD_NAS_ROOT" ]]; then
+            echo "::error::The CPU runner cannot access staged selection and results on its /wl_nas mount"
+            exit 1
+          fi
+
       - name: Run JSON hardware cases
         id: hardware
         uses: t-head/ci-infra/cluster-run@main
@@ -377,8 +395,16 @@ jobs:
             privileged: true
             host_network: true
             dns_policy: ClusterFirstWithHostNet
-          host_volumes: /dev/infiniband:/dev/infiniband
+          host_volumes: >-
+            /dev/infiniband:/dev/infiniband,
+            /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:rw
           setup_command: |
+            set -euo pipefail
+            run_root='/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}'
+            if ! mountpoint -q "$run_root" || [[ ! -w "$run_root/results" ]]; then
+              echo "Missing or unwritable run-owned NAS mount: $run_root" >&2
+              exit 1
+            fi
             export EXPECTED_WHEEL_SHA256='${{ env.EXPECTED_WHEEL_SHA256 }}'
             export BUILD_VERSION='${{ env.BUILD_VERSION }}'
             export MOONEP_REVISION='${{ env.MOONEP_REVISION }}'
@@ -388,8 +414,8 @@ jobs:
             exec python3 -S -B "$SOURCE_DIR/MoonEP/.github/xtest/run_daily_cases.py" run '${{ matrix.plan }}' \
               --source "$SOURCE_DIR/MoonEP" \
               --hardware-profile '${{ env.HARDWARE_PROFILE }}' --build-artifact-id '${{ env.BUILD_ARTIFACT_ID }}' \
-              --selection-dir '/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups/${{ env.GROUPS_SHA256 }}' \
-              --output '/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-${{ matrix.plan }}'
+              --selection-dir '/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups/${{ env.GROUPS_SHA256 }}' \
+              --output '/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-${{ matrix.plan }}'
 
       - name: Record separate worker logs on NAS
         if: always() && steps.hardware.outcome != 'skipped'
