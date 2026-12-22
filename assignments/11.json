@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "master",
+    "head_sha": "64cabeff8fb90bb0cfb4fa803d5588b6acc951f6",
+    "input_fingerprint": "4a127485f3adfb34e366dc311139b955a1844911e827179f36f0088cdc6462a1",
+    "omitted_patches": [],
+    "pr_number": 11,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "Changes are concentrated in CI/CD pipeline and xtest infrastructure under .github: `.github/workflows/moonep-daily.yml` adds a new scheduled/dispatch hardware workflow with build, smoke-test, matrix scheduling, NAS staging, and reconciliation jobs; `.github/workflows/checkin.yml` updates `paths-ignore` to avoid triggering Checkin for Daily-only files. Supporting infra is all in `.github/xtest/` (`run_daily_cases.py`, `setup_daily_worker.sh`, `export_daily_cases.py`, `test_daily_cases.py`, `test_lists/*.json`, `HARDWARE_PROFILES.md`) and directly drives workflow matrix generation, worker execution, and result publication. No MoonEP kernel/runtime/API module behavior is changed."
+    },
+    "run_number": 30
+  },
+  "pending_run_id": 51036499831,
+  "reviewers": {
+    "ci": 340459893
+  }
+}
