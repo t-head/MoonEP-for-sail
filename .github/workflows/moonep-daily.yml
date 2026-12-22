@@ -271,6 +271,9 @@ jobs:
     container:
       image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     outputs:
       groups_sha256: ${{ steps.selection.outputs.groups_sha256 }}
     env:
@@ -287,7 +290,6 @@ jobs:
           persist-credentials: false
 
       - name: Initialize the run-owned NAS directory
-        shell: bash
         run: |
           set -euo pipefail
           if ! mountpoint -q /wl_nas || [[ ! -d /wl_nas/github/comm || ! -w /wl_nas/github/comm ]]; then
@@ -298,7 +300,6 @@ jobs:
 
       - name: Publish content-addressed case selection
         id: selection
-        shell: bash
         run: |
           set -euo pipefail
           umask 022
