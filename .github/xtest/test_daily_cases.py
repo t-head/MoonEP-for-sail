@@ -49,6 +49,18 @@ class DailyCasesTest(unittest.TestCase):
         self.assertIn(f"--selection-dir '{worker}/cache/case-groups/", hardware)
         self.assertIn(f"--output '{worker}/results/moonep-", hardware)
 
+    def test_checkouts_use_the_workflow_event_commit(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows" / "moonep-daily.yml").read_text(encoding="utf-8")
+        checkouts = workflow.split("uses: actions/checkout@")[1:]
+        self.assertTrue(checkouts)
+        for checkout in checkouts:
+            checkout = checkout.split("\n      - ", 1)[0]
+            self.assertIn("          ref: ${{ github.sha }}\n", checkout)
+            self.assertIn("          persist-credentials: false\n", checkout)
+            self.assertNotIn("          repository:", checkout)
+        self.assertNotIn("needs.prepare.outputs.source_sha", workflow)
+        self.assertNotIn("needs.prepare.outputs.source_repository", workflow)
+
     def test_full_and_individual_matrices(self):
         expected = [(0, 8, 2), (2, 8, 1), (4, 8, 1), (8, 8, 1), (0, 16, 3)]
         entries = matrix("full")["include"]
