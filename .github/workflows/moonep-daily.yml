@@ -42,11 +42,10 @@ jobs:
       build_version: ${{ steps.run-metadata.outputs.version }}
       hardware_profile: ${{ inputs.hardware_profile || 'full' }}
       hardware_matrix: ${{ steps.hardware-matrix.outputs.include }}
-      source_repository: ${{ github.repository }}
-      source_sha: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           path: MoonEP
           persist-credentials: false
 
@@ -86,14 +85,13 @@ jobs:
     env:
       source_home: /workspace/source/MoonEP
       build_output: /workspace/source/output
-      MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+      MOONEP_REVISION: ${{ github.sha }}
       MAX_JOBS: '8'
     steps:
       - name: Check out source
         uses: actions/checkout@v4
         with:
-          repository: ${{ needs.prepare.outputs.source_repository }}
-          ref: ${{ needs.prepare.outputs.source_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           path: MoonEP
           persist-credentials: false
@@ -276,7 +274,7 @@ jobs:
     outputs:
       groups_sha256: ${{ steps.selection.outputs.groups_sha256 }}
     env:
-      MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+      MOONEP_REVISION: ${{ github.sha }}
       HARDWARE_PROFILE: ${{ needs.prepare.outputs.hardware_profile }}
       BUILD_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
       RUN_ROOT: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}
@@ -284,7 +282,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
+          ref: ${{ github.sha }}
           path: MoonEP
           persist-credentials: false
 
@@ -344,7 +342,7 @@ jobs:
       SELECTION_DIR: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups/${{ needs.stage-selection.outputs.groups_sha256 }}
       EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
       BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
-      MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+      MOONEP_REVISION: ${{ github.sha }}
       RESULT_NAS_ROOT: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-${{ matrix.plan }}
       UPLOAD_NAS_ROOT: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/results/moonep-upload-ready
     steps:
@@ -359,8 +357,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
         with:
-          repository: ${{ needs.prepare.outputs.source_repository }}
-          ref: ${{ needs.prepare.outputs.source_sha }}
+          ref: ${{ github.sha }}
           path: MoonEP
           persist-credentials: false
 
