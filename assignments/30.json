@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "master",
+    "head_sha": "76e3c2bc3a16e4f5234cd678b8380ca2018d5545",
+    "input_fingerprint": "99b4ffe33b22cfff81ace8d76000acba12adbc29baeeff51820b97894ff22502",
+    "omitted_patches": [],
+    "pr_number": 30,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "Changes are centered on CI pipeline and xtest infrastructure: `.github/workflows/moonep-daily.yml` is a new scheduled/push/dispatch hardware workflow with build, artifact, staging, and cluster-run jobs; `.github/workflows/checkin.yml` adds `paths-ignore` to avoid triggering Checkin on Daily-only edits; and all supporting logic lands under `.github/xtest/` (`run_daily_cases.py`, `setup_daily_worker.sh`, `export_daily_cases.py`, `test_daily_cases.py`, `test_lists/*.json`, `HARDWARE_PROFILES.md`) to define, run, validate, and document Daily hardware cases. Per module boundaries, checkin workflows plus xtest infra under `.github/` map to `ci`, with no runtime/kernel/API module behavior changes."
+    },
+    "run_number": 31
+  },
+  "pending_run_id": 51038487252,
+  "reviewers": {
+    "ci": 333302477
+  }
+}
