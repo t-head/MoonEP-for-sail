@@ -1,22 +1,14 @@
 name: MoonEP Checkin
-run-name: MoonEP ${{ inputs.hardware_profile || 'checkin' }} (${{ github.ref_name }})
 
 on:
   push:
+    paths-ignore:
+      - '.github/workflows/moonep-daily.yml'
+      - '.github/xtest/*daily*'
+      - '.github/xtest/HARDWARE_PROFILES.md'
+      - '.github/xtest/test_lists/**'
   workflow_dispatch:
     inputs:
-      hardware_profile:
-        description: Keep checkin, run all five hardware plans, or select one topology
-        type: choice
-        default: checkin
-        options:
-          - checkin
-          - full
-          - m890p-single
-          - m890p-nodes2
-          - m890p-nodes4
-          - m890p-nodes8
-          - oam810e-single
       pull_request_number:
         description: Open PR number for maintainer-approved external checkin
         required: false
@@ -30,9 +22,6 @@ permissions:
   contents: read
   statuses: write
 
-env:
-  IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
-
 jobs:
   prepare:
     name: Prepare checkin inputs
@@ -41,7 +30,6 @@ jobs:
     outputs:
       build_version: ${{ steps.run-metadata.outputs.version }}
       test_suites_revision: ${{ steps.test-inputs.outputs.revision }}
-      hardware_matrix: ${{ steps.hardware-matrix.outputs.include }}
       source_repository: ${{ steps.source.outputs.repository }}
       source_sha: ${{ steps.source.outputs.sha }}
       pull_request_number: ${{ steps.source.outputs.pull_request_number }}
@@ -55,14 +43,10 @@ jobs:
         env:
           PULL_REQUEST_NUMBER: ${{ inputs.pull_request_number }}
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
-          HARDWARE_PROFILE: ${{ inputs.hardware_profile || 'checkin' }}
         with:
           script: |
             const prNumber = process.env.PULL_REQUEST_NUMBER.trim();
             const expectedHeadSha = process.env.EXPECTED_HEAD_SHA.trim();
-            if ((prNumber || expectedHeadSha) && process.env.HARDWARE_PROFILE !== "checkin") {
-              throw new Error("extended hardware profiles require a branch in this repository, not an external PR input");
-            }
             if (!prNumber) {
               if (expectedHeadSha) {
                 throw new Error("expected_head_sha requires pull_request_number");
@@ -119,19 +103,7 @@ jobs:
           print(f"Build and test version: {version}")
           PY
 
-      - name: Validate JSON hardware case lists and prepare matrix
-        id: hardware-matrix
-        if: inputs.hardware_profile != '' && inputs.hardware_profile != 'checkin'
-        env:
-          HARDWARE_PROFILE: ${{ inputs.hardware_profile }}
-        run: |
-          set -euo pipefail
-          python3 -S -B -m unittest discover -s MoonEP/.github/xtest -p test_daily_cases.py
-          include=$(python3 -S -B MoonEP/.github/xtest/run_daily_cases.py matrix "${HARDWARE_PROFILE}")
-          printf 'include=%s\n' "${include}" >> "${GITHUB_OUTPUT}"
-
       - name: Validate native CSV and case commands
-        if: inputs.hardware_profile == '' || inputs.hardware_profile == 'checkin'
         id: test-inputs
         run: |
           set -euo pipefail
@@ -154,6 +126,7 @@ jobs:
     outputs:
       artifact_sha256: ${{ steps.artifact.outputs.sha256 }}
     env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
       source_home: /workspace/source/MoonEP
       build_output: /workspace/source/output
       MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
@@ -288,6 +261,7 @@ jobs:
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 30
     env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
       BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
     steps:
       - name: Download built wheel
@@ -336,7 +310,6 @@ jobs:
             bash /tmp/test-sail.sh
 
   xtest:
-    if: needs.prepare.outputs.hardware_matrix == ''
     name: Checkin hardware cases (m890p)
     needs: [prepare, build, test]
     runs-on: k8s-runner-group-cpu-thead
@@ -347,6 +320,7 @@ jobs:
       run:
         shell: bash
     env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
       TEST_SUITES_REVISION: ${{ needs.prepare.outputs.test_suites_revision }}
       TEST_CSV: perf_890P_SHM_single_node_plan.csv
       EXPECTED_CASES: '2'
@@ -533,7 +507,7 @@ jobs:
   results:
     name: Reconcile checkin hardware result
     needs: [prepare, build, xtest]
-    if: always() && needs.prepare.outputs.hardware_matrix == '' && needs.prepare.result == 'success' && needs.build.result == 'success'
+    if: always() && needs.prepare.result == 'success' && needs.build.result == 'success'
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 20
     env:
@@ -574,113 +548,10 @@ jobs:
             --wheel-sha256 "${EXPECTED_WHEEL_SHA256}" \
             --reconcile-only
 
-  daily-hardware:
-    name: MoonEP hardware (${{ matrix.plan }})
-    if: needs.prepare.outputs.hardware_matrix != ''
-    needs: [prepare, build, test]
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.hardware_matrix) }}
-    runs-on: k8s-runner-group-cpu-thead
-    container:
-      image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 750
-    defaults:
-      run:
-        shell: bash
-    env:
-      PLAN: ${{ matrix.plan }}
-      EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
-      BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
-      MOONEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
-      RESULT_NAS_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/moonep-${{ matrix.plan }}
-    steps:
-      - name: Ensure Python is available in the job container
-        run: |
-          set -euo pipefail
-          if ! command -v python3 >/dev/null 2>&1; then
-            apt-get update
-            apt-get install -y --no-install-recommends python3
-          fi
-
-      - name: Check out source
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.source_repository }}
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          path: MoonEP
-          persist-credentials: false
-
-      - name: Download built wheel
-        uses: actions/download-artifact@v4
-        with:
-          name: moonep-sail-ubuntu2404-py312
-          path: output/test-artifact
-
-      - name: Run JSON hardware cases
-        id: hardware
-        uses: t-head/ci-infra/cluster-run@main
-        with:
-          image: ${{ env.IMAGE }}
-          launch_mode: each-node
-          nnodes: ${{ matrix.cluster_nodes }}
-          nproc_per_node: ${{ matrix.cards }}
-          node_selector: ${{ matrix.selector }}
-          master_port: 34567
-          namespace: ppu-sched
-          timeout_minutes: 720
-          cleanup_policy: always
-          container_options: |
-            privileged: true
-            host_network: true
-            dns_policy: ClusterFirstWithHostNet
-          host_volumes: /dev/infiniband:/dev/infiniband
-          setup_command: |
-            export EXPECTED_WHEEL_SHA256='${{ env.EXPECTED_WHEEL_SHA256 }}'
-            export BUILD_VERSION='${{ env.BUILD_VERSION }}'
-            export MOONEP_REVISION='${{ env.MOONEP_REVISION }}'
-            source "$SOURCE_DIR/MoonEP/.github/xtest/setup_daily_worker.sh"
-          command: |
-            set -euo pipefail
-            exec python3 -S -B "$SOURCE_DIR/MoonEP/.github/xtest/run_daily_cases.py" run '${{ matrix.plan }}' \
-              --source "$SOURCE_DIR/MoonEP" \
-              --output '/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/moonep-${{ matrix.plan }}'
-
-      - name: Collect per-node logs and results
-        if: always() && steps.hardware.outcome != 'skipped'
-        run: |
-          set -euo pipefail
-          mkdir -p output/daily-results
-          cp -a "${RESULT_NAS_ROOT}/." output/daily-results/
-
-      - name: Upload per-node logs and results
-        id: result-artifact
-        if: always() && steps.hardware.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
-        with:
-          name: moonep-${{ matrix.plan }}-results
-          path: output/daily-results
-          if-no-files-found: error
-          retention-days: 30
-          overwrite: true
-
-      - name: Reconcile every selected case on every node
-        if: always() && steps.result-artifact.outcome == 'success'
-        run: |
-          set -euo pipefail
-          python3 -S -B MoonEP/.github/xtest/run_daily_cases.py reconcile "${PLAN}" \
-            --output output/daily-results | tee -a "${GITHUB_STEP_SUMMARY}"
-
-      - name: Clean run-owned NAS results
-        if: always() && steps.result-artifact.outcome == 'success'
-        run: |
-          set -euo pipefail
-          rm -rf "${RESULT_NAS_ROOT}" 2>/dev/null || sudo -n rm -rf "${RESULT_NAS_ROOT}"
-
   checkin:
     name: checkin
     needs: [prepare, build, test, xtest, results]
-    if: always() && (inputs.hardware_profile == '' || inputs.hardware_profile == 'checkin')
+    if: always()
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 10
     steps:

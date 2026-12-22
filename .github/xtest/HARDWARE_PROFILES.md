@@ -1,11 +1,11 @@
-# MoonEP hardware profiles
+# MoonEP Daily hardware profiles
 
-Open **Actions → MoonEP Checkin → Run workflow** and choose a branch in this repository.
-Ordinary pushes and `hardware_profile: checkin` keep the existing 890P single-node
-check-in gate. Choose `full` to build and smoke-test the same SAIL wheel once, then
-run all five JSON-backed hardware plans. You can also select a single plan to
-validate one allocation without requesting the other four. Do not supply the
-external-PR inputs with an extended profile.
+**Actions → MoonEP Daily → Run workflow** runs all five plans (`full`) or
+one selected topology. Before this workflow reaches the default branch, pushes
+that change Daily files on `ci/moonep-hardware-*` branches trigger `full`.
+The separate MoonEP Checkin workflow does not run for changes limited to Daily
+files. Daily builds and smoke-tests its own SAIL wheel with the check-in recipe;
+it neither invokes Checkin nor uses artifacts from a Checkin run.
 
 | Profile | Nodes | PPUs per node | Cases |
 | --- | ---: | ---: | ---: |
@@ -15,19 +15,35 @@ external-PR inputs with an extended profile.
 | `m890p-nodes8` | 8 | 8 | 1 |
 | `oam810e-single` | 1 | 16 | 3 |
 
-The 810E allocation runs the original 16-rank benchmark, 8-rank benchmark and
-8-rank functional suite. Each worker verifies and installs the exact wheel from
-the build job. The multi-node benchmarks launch `torchrun` on every node using the
-node rank and rendezvous address from `cluster-run`. Each plan uploads its own
-`moonep-<plan>-results` artifact with per-node logs, argv and exit codes. The job
-fails if any expected result is missing, belongs to a different build, or failed.
+Multi-node 890P jobs require every node in one ICN rack (`rack_policy: same`);
+if a rack lacks capacity, the job waits rather than spilling to another rack.
+The 810E plan preserves the 16-rank benchmark, 8-rank benchmark and 8-rank
+functional suite on one node.
+
+## NAS output
+
+All paths are under `/wl_nas/devops/<run_id>-<run_attempt>/` on the runner and
+`/mnt/wl_nas/devops/<run_id>-<run_attempt>/` in worker pods:
+
+- `moonep-<plan>/node-<rank>/case-<index>.log`: separate raw log for every node and case;
+  each node records its status and wheel identity in `result.json`.
+- `moonep-<plan>/node-0/case-<index>.csv`: one benchmark table for the entire EP group.
+  `bench_comm` performs cross-rank reductions and only global rank 0 writes the CSV.
+- `moonep-upload-ready/<plan>.json`: atomic, per-plan upload payload, published only
+  after all expected nodes and case exit codes are verified. The metric names and
+  two-decimal mean across benchmark rows follow `MoonEP_test_suites`. Do not average
+  the global table again across nodes. Functional cases carry empty metrics and
+  their log paths. Log paths in the payload are relative to the run directory.
+
+Raw logs and upload-ready performance data are kept on NAS. This workflow does
+not upload worker logs to GitHub or submit the payload directly to QG/ES.
 
 ## Refresh the case lists
 
 Use a clean checkout of the desired `MoonEP_test_suites` revision. The exporter
-reads the referenced Python files as syntax trees (no import or xtest execution)
-and copies the literal `command` into each PCCL-style `explicit_cases` list.
-Review the generated diff before committing. GitHub does not fetch the test suite.
+reads the referenced Python files as syntax trees without importing them, and
+copies the literal commands into PCCL-style `explicit_cases` lists. GitHub does
+not fetch the test suite. Daily only adds `--out` to the runtime benchmark invocation.
 
 ```bash
 python3 -S -B .github/xtest/export_daily_cases.py /path/to/MoonEP_test_suites

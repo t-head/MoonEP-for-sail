@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Run and reconcile the explicit, PCCL-style MoonEP hardware case lists."""
 import argparse
+import csv
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
+from statistics import fmean
 import subprocess
 import sys
 import tempfile
 import time
-
-from run_moonep_cases import DAILY_ENV, sha256_file, terminate_process, write_json
 
 ROOT = Path(__file__).resolve().parent
 PLANS = {
@@ -24,6 +27,49 @@ PLANS = {
 }
 M890P = "board-type=ZW-M890P,nic-type=cx8"
 OAM810E = "board-type=OAM-810E,nic-type=eic"
+DAILY_ENV = {
+    "NCCL_DEBUG_SUBSYS": "INIT,PROFILE",
+    "NCCL_DEBUG": "TRACE",
+    "NCCL_COMM_BLOCKING": "1",
+    "PCCL_STATE_MONITOR_LEVEL": "2",
+    "PCCL_STATE_MONITOR_TIMEOUT_MS": "300000",
+    "PCCL_DEBUG_DUMP_DIR": "/ppusw/dump/ppu1.0/moonep/",
+    "PPU_TEST_UPLOAD": "false",
+}
+# Map the benchmark CSV fields to the metric keys used by MoonEP_test_suites.
+PERF_METRICS = {
+    "plan_us": "planning_us",
+    "d_fwd": "dispatch_fwd_us", "d_bwd": "dispatch_bwd_us",
+    "e_fwd": "epilogue_fwd_us", "e_bwd": "epilogue_bwd_us",
+    "cp_fwd": "combine_prologue_fwd_us", "cp_bwd": "combine_prologue_bwd_us",
+    "c_fwd": "combine_fwd_us", "c_bwd": "combine_bwd_us",
+    "pf": "prefetch_us", "gr": "grad_reduce_us",
+    "DfGB/s": "dispatch_fwd_GBps", "DbGB/s": "dispatch_bwd_GBps",
+    "CfGB/s": "combine_fwd_GBps", "CbGB/s": "combine_bwd_GBps",
+    "EfTotGB": "epilogue_fwd_total_GBps", "EbTotGB": "epilogue_bwd_total_GBps",
+    "CpFTot": "combine_prologue_fwd_total_GBps", "CpBTot": "combine_prologue_bwd_total_GBps",
+    "PfGB/s": "prefetch_GBps", "GrGB/s": "grad_reduce_GBps",
+}
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def terminate_process(process):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def is_benchmark(case):
+    return shlex.split(case["cmd"])[0] == "torchrun"
 
 
 def command_argv(case, nodes, rank, master_addr):
@@ -71,7 +117,7 @@ def load_plan(plan):
         if nodes > 1 and not {f"--nnodes={nodes}", f"--node_rank={nodes - 1}",
                               "--master_addr=worker-0.example"}.issubset(argv):
             raise ValueError(f"missing distributed arguments for {case['name']}")
-    return cases, sha256_file(path)
+    return cases, hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def matrix(profile):
@@ -81,7 +127,8 @@ def matrix(profile):
         load_plan(plan)
         _, nodes, cards, _ = PLANS[plan]
         include.append({"plan": plan, "cluster_nodes": nodes if nodes > 1 else 0,
-                        "cards": cards, "selector": OAM810E if plan.startswith("oam810e-") else M890P})
+                        "cards": cards, "selector": OAM810E if plan.startswith("oam810e-") else M890P,
+                        "rack_policy": "same" if nodes > 1 else ""})
     return {"include": include}
 
 
@@ -93,6 +140,7 @@ def execute(plan, cases, identity, source, output, timeout):
     master = os.environ["MASTER_ADDR"]
     if nodes > 1 and (not master or master in {"localhost", "127.0.0.1"}):
         raise ValueError("distributed case requires a remote rendezvous address")
+    output = output.resolve()
     rank_output = output / f"node-{rank}"
     rank_output.mkdir(parents=True, exist_ok=False)
     env = {**os.environ, **DAILY_ENV}
@@ -104,6 +152,9 @@ def execute(plan, cases, identity, source, output, timeout):
             shutil.copytree(source / directory, Path(workdir) / directory)
         for index, case in enumerate(cases, 1):
             argv = command_argv(case, nodes, rank, master)
+            if is_benchmark(case):
+                # bench_comm computes cross-rank values and writes its CSV only on global rank 0.
+                argv.extend(["--out", str(output / "node-0" / f"case-{index}.csv")])
             log = f"case-{index}.log"
             print(f"[{rank}] {case['name']}: {shlex.join(argv)}", flush=True)
             started = time.monotonic()
@@ -125,7 +176,28 @@ def execute(plan, cases, identity, source, output, timeout):
     return int(any(result["return_code"] != 0 for result in results))
 
 
-def reconcile(plan, cases, identity, output):
+def performance_metrics(path, total_ranks):
+    values = {metric: [] for metric in PERF_METRICS}
+    with path.open(newline="", encoding="utf-8") as source:
+        reader = csv.DictReader(source)
+        if not set(["ep", *PERF_METRICS.values()]).issubset(reader.fieldnames or ()):
+            raise ValueError(f"missing benchmark CSV columns: {path}")
+        for row in reader:
+            if int(row["ep"]) != total_ranks:
+                raise ValueError(f"benchmark CSV EP size does not match {total_ranks}: {path}")
+            for metric, column in PERF_METRICS.items():
+                value = float(row[column])
+                if not math.isfinite(value):
+                    raise ValueError(f"invalid {column} in {path}")
+                values[metric].append(value)
+    if not values["plan_us"]:
+        raise ValueError(f"no complete benchmark results in {path}")
+    # Matches xtest's per-case mean across benchmark rows. Each row is already reduced
+    # across all ranks by the benchmark; rank 0's table is not a rank-0-only measurement.
+    return {metric: f"{fmean(rows):.2f}" for metric, rows in values.items()}
+
+
+def reconcile(plan, cases, identity, output, summary=None):
     _, nodes, _, _ = PLANS[plan]
     expected = [case["id"] for case in cases]
     for rank in range(nodes):
@@ -139,6 +211,23 @@ def reconcile(plan, cases, identity, output):
         for index, row in enumerate(rows, 1):
             if row["return_code"] != 0 or not (rank_output / f"case-{index}.log").is_file():
                 raise ValueError(f"failed or missing case {row['id']} on node {rank}")
+    statistics = []
+    for index, case in enumerate(cases, 1):
+        total_ranks = nodes * case["processes_per_node"]
+        csv_relpath = f"node-0/case-{index}.csv" if is_benchmark(case) else None
+        metrics = performance_metrics(output / csv_relpath, total_ranks) if csv_relpath else {}
+        statistics.append({
+            "case_id": case["id"],
+            "case_name": case["name"].removeprefix("test_ppu_"),
+            "runtimeConfig": {"node_num": nodes, "ppu_num": total_ranks},
+            "data": metrics,
+            "metrics": metrics,
+            "log_files": [f"moonep-{plan}/node-{rank}/case-{index}.log" for rank in range(nodes)],
+            "benchmark_csv": f"moonep-{plan}/{csv_relpath}" if csv_relpath else None,
+        })
+    if summary is not None:
+        write_json(summary, {"schema_version": 1, "status": "PASSED", "build": identity,
+                             "result_statistics": statistics})
     print(f"{plan}: {len(cases)} case(s) passed on all {nodes} node(s)")
     return 0
 
@@ -149,6 +238,7 @@ def main():
     parser.add_argument("selection", choices=("full", *PLANS))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--summary", type=Path, help="write the NAS payload after reconciling every node")
     parser.add_argument("--case-timeout", type=int, default=3600)
     args = parser.parse_args()
     if args.mode == "matrix":
@@ -161,7 +251,7 @@ def main():
         key: os.environ[key] for key in ("MOONEP_REVISION", "BUILD_VERSION", "EXPECTED_WHEEL_SHA256")
     }}
     if args.mode == "reconcile":
-        return reconcile(args.selection, cases, identity, args.output)
+        return reconcile(args.selection, cases, identity, args.output, args.summary)
     if args.source is None:
         parser.error("run requires --source")
     return execute(args.selection, cases, identity, args.source, args.output, args.case_timeout)
