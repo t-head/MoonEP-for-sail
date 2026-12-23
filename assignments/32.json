@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "master",
+    "head_sha": "e4db8cb5f9bad9b0dfe2ba88dc4ba75fc6005274",
+    "input_fingerprint": "848ae7b040c5310f6b6f0f24dc80ac246b7cb115440e8a7086e65328cc9f0d17",
+    "omitted_patches": [],
+    "pr_number": 32,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "cpp-dispatch"
+      ],
+      "reason": "Changes are concentrated in dispatch send-path behavior: `csrc/impls/dispatch.cuh` updates `dispatch_impl` with dynamic row ticketing for all bulk-transfer-eligible rows, adds peer-grouped multi-pass ownership logic (`PeerTile`, `passes`, `phase/owner` gating), and adjusts bulk-chunk broadcast flow for grouped peers. `csrc/kernels/dispatch.hpp` wires new dispatch warp/peer tiling policy (`DispatchWarpConfig.peer_tile`, tuned `dispatch_warps(...)`, and kernel instantiation parameter) and launch-time single-pass-weights handling, which are dispatch scheduling/epilogue execution decisions rather than planning/combine/runtime API changes. `tests/test_dispatch.py` adds grouped dispatch cases for EP8/EP16 biased routing to validate this dispatch behavior."
+    },
+    "run_number": 37
+  },
+  "pending_run_id": 51323501892,
+  "reviewers": {
+    "cpp-dispatch": 340404662
+  }
+}
