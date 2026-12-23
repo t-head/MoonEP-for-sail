@@ -18,12 +18,14 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
+M890P_CASE_PLATFORM = "M890P_cx8"
+# File stems are public names, separate from the stable workflow/NAS profile IDs.
 PLANS = {
-    "m890p-single": ("perf_890P_SHM_single_node", 1, 8, 2),
-    "m890p-nodes2": ("perf_890P_SHM_multi_nodes2", 2, 8, 1),
-    "m890p-nodes4": ("perf_890P_SHM_multi_nodes4", 4, 8, 1),
-    "m890p-nodes8": ("perf_890P_SHM_multi_nodes8", 8, 8, 1),
-    "oam810e-single": ("perf_810E_single_node", 1, 16, 3),
+    "m890p-single": (f"{M890P_CASE_PLATFORM}-single", 1, 8, 2),
+    "m890p-nodes2": (f"{M890P_CASE_PLATFORM}-nodes2", 2, 8, 1),
+    "m890p-nodes4": (f"{M890P_CASE_PLATFORM}-nodes4", 4, 8, 1),
+    "m890p-nodes8": (f"{M890P_CASE_PLATFORM}-nodes8", 8, 8, 1),
+    "oam810e-single": ("oam810e-single", 1, 16, 3),
 }
 M890P = "board-type=ZW-M890P,nic-type=cx8"
 OAM810E = "board-type=OAM-810E,nic-type=eic"
@@ -161,18 +163,24 @@ def command_argv(case, nodes, rank, master_addr):
     return argv
 
 
+def case_list_path(plan):
+    return ROOT / "test_lists" / f"{PLANS[plan][0]}.json"
+
+
 def load_plan(plan):
-    prefix, nodes, cards, count = PLANS[plan]
-    path = ROOT / "test_lists" / f"{plan}.json"
+    _, nodes, cards, count = PLANS[plan]
+    path = case_list_path(plan)
     data = json.loads(path.read_text(encoding="utf-8"))
     cases = data["explicit_cases"]
     provenance = data["provenance"]
-    if (data["schema_version"], data["family"], len(cases), provenance["source_case_count"],
-            provenance["source_csv"]) != (1, plan, count, count, f"csv/perf/{prefix}_plan.csv"):
+    if (data["schema_version"], data["family"], len(cases), provenance["source_case_count"]) != (1, plan, count, count):
         raise ValueError(f"case list metadata/count mismatch for {plan}")
     if not re.fullmatch(r"[a-f0-9]{40}", provenance["source_revision"]):
         raise ValueError(f"invalid source revision for {plan}")
-    for key in ("id", "name", "source_case"):
+    if any(type(case["source_row"]) is not int or case["source_row"] != row
+           for row, case in enumerate(cases, start=1)):
+        raise ValueError(f"invalid source row order for {plan}")
+    for key in ("id", "name"):
         if len({case[key] for case in cases}) != count or any(not case[key] for case in cases):
             raise ValueError(f"missing or duplicate case {key} for {plan}")
     for case in cases:

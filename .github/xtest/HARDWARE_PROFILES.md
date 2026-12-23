@@ -67,8 +67,14 @@ not upload worker logs to GitHub or submit the payload directly to QG/ES.
 
 Use a clean checkout of the desired `MoonEP_test_suites` revision. The exporter
 reads the referenced Python files as syntax trees without importing them, and
-copies the literal commands into PCCL-style `explicit_cases` lists. GitHub does
-not fetch the test suite. Daily only adds `--out` to the runtime benchmark invocation.
+copies the literal commands into PCCL-style `explicit_cases` lists. The 890P
+lists (`M890P_cx8-*.json`) use `M890P_cx8` in their Case names and IDs. The
+exporter reconstructs public Case identities from the platform and benchmark
+parameters rather than publishing upstream platform labels or file paths.
+Provenance records the source revision and each 1-based data row in the source
+plan selected by the hardware profile. Hardware profile IDs and NAS payload
+filenames are unchanged. GitHub does not fetch the test suite. Daily only adds
+`--out` to the runtime benchmark invocation.
 
 ```bash
 python3 -S -B .github/xtest/export_daily_cases.py /path/to/MoonEP_test_suites

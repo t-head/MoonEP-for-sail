@@ -7,10 +7,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from export_daily_cases import export
 from run_daily_cases import (
-    PERF_METRICS, PLANS, command_argv, execute, load_plan, matrix, performance_metrics, reconcile,
+    PERF_METRICS, PLANS, case_list_path, command_argv, execute, load_plan, matrix, performance_metrics, reconcile,
     require_staged_plan, selection, stage_selection,
 )
+from run_moonep_cases import CSV_FIELDS
 
 
 def write_benchmark_csv(path, ep, *values):
@@ -60,6 +62,45 @@ class DailyCasesTest(unittest.TestCase):
             self.assertNotIn("          repository:", checkout)
         self.assertNotIn("needs.prepare.outputs.source_sha", workflow)
         self.assertNotIn("needs.prepare.outputs.source_repository", workflow)
+
+    def test_m890p_json_files_and_case_identities_use_the_public_platform(self):
+        profiles = ("single", "nodes2", "nodes4", "nodes8")
+        names = case_list_path("m890p-single").parent.glob("*.json")
+        self.assertEqual({path.name for path in names},
+                         {f"M890P_cx8-{profile}.json" for profile in profiles} | {"oam810e-single.json"})
+        for profile in profiles:
+            cases, _ = load_plan(f"m890p-{profile}")
+            for case in cases:
+                self.assertRegex(case["name"], r"^test_ppu_(?:benchcomm|MoonEP)_M890P_cx8_")
+                self.assertTrue(case["id"].startswith("perf-perf_M890P_cx8-"))
+
+    def test_export_uses_public_names_without_publishing_upstream_labels(self):
+        plan = "m890p-nodes2"
+        cases, _ = load_plan(plan)
+        expected = cases[0]
+        prefix = "perf_890P_INTERNAL_LABEL_multi_nodes2"
+        name = expected["name"].replace("M890P_cx8", "INTERNAL_LABEL")
+        case = "test/cases/INTERNAL_LABEL/benchmark.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            suites = Path(tmp)
+            csv_path = suites / "csv/perf" / f"{prefix}_plan.csv"
+            csv_path.parent.mkdir(parents=True)
+            with csv_path.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS)
+                writer.writeheader()
+                writer.writerow({"case ID": expected["id"].replace("M890P_cx8", "INTERNAL_LABEL"),
+                                 "name": name, "suite": f"{prefix}_suite", "case path": case,
+                                 "cmd": f"xtest case {case}", "cwd": "../MoonEP_test_suites/v2"})
+            source = suites / "v2" / case
+            source.parent.mkdir(parents=True)
+            source.write_text(f"case_name = {name!r}\nwork_root = 'MoonEP'\ncommand = {expected['cmd']!r}\n",
+                              encoding="utf-8")
+            result = export(suites, "a" * 40, plan)
+            self.assertEqual(result["explicit_cases"], cases)
+            self.assertNotIn("INTERNAL_LABEL", json.dumps(result))
+            (csv_path.parent / "perf_M890P_cx8_multi_nodes2_plan.csv").touch()
+            with self.assertRaisesRegex(ValueError, "expected one upstream CSV"):
+                export(suites, "a" * 40, plan)
 
     def test_full_and_individual_matrices(self):
         expected = [(0, 8, 2), (2, 8, 1), (4, 8, 1), (8, 8, 1), (0, 16, 3)]
@@ -191,6 +232,8 @@ class DailyCasesTest(unittest.TestCase):
                 write_benchmark_csv(output / "node-1" / "case-1.csv", 16, 50)
                 self.assertEqual(reconcile(plan, cases, build, output, summary), 0)
                 stats = json.loads(summary.read_text(encoding="utf-8"))["result_statistics"][0]
+                self.assertTrue(stats["case_name"].startswith("benchcomm_M890P_cx8_"))
+                self.assertTrue(stats["case_id"].startswith("perf-perf_M890P_cx8-"))
                 self.assertEqual(stats["data"], dict.fromkeys(PERF_METRICS, "15.00"))
                 self.assertEqual(stats["runtimeConfig"], {"node_num": 2, "ppu_num": 16})
                 refs = [*stats["log_files"], stats["benchmark_csv"]]
