@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 335834228,
+    "base_ref": "master",
+    "head_sha": "a7f4ede3ae12f3544c3b60bfcaa46d9fa6a3ab70",
+    "input_fingerprint": "e9783cdcb90c496587aba88478bb95b913b62b8ebff68926094873bd3004aa30",
+    "omitted_patches": [],
+    "pr_number": 34,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "cpp-prefetch-grad-reduce"
+      ],
+      "reason": "The only changed file is csrc/prefetch_ltoki.cc, which is owned by cpp-prefetch-grad-reduce (the catalog explicitly includes the LToKI host path there). The edit modifies prefetch_ltoki_jit_options() to change include-flag construction/order (adding sdk_home/include conditionally before existing include paths), which affects LTOKI prefetch kernel JIT compilation behavior for the prefetch feature rather than shared API/runtime contracts."
+    },
+    "run_number": 38
+  },
+  "pending_run_id": 51362721010,
+  "reviewers": {
+    "cpp-prefetch-grad-reduce": 340404662
+  }
+}
