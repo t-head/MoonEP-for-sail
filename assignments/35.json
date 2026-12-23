@@ -1,0 +1,26 @@
+{
+  "classification": {
+    "author_id": 335834228,
+    "base_ref": "master",
+    "head_sha": "612a3317ccac6875e0e9d713f5993e6d87984275",
+    "input_fingerprint": "d4a65a3a79d95dfb76877a4198324c10990daa86d519a8152f87331f8322085a",
+    "omitted_patches": [],
+    "pr_number": 35,
+    "proposal": {
+      "additional_modules": [
+        "cpp-combine"
+      ],
+      "modules": [
+        "cpp-prefetch-grad-reduce",
+        "cpp-api-runtime-jit"
+      ],
+      "reason": "Primary is cpp-prefetch-grad-reduce because csrc/prefetch_ltoki.cc changes prefetch_ltoki_jit_options(), reordering/adding include-path flags for ltOki kernel JIT compilation, which is prefetch-specific behavior. Secondary is cpp-api-runtime-jit because csrc/common/moonep_common.cuh adds SDK-version-gated bf16 conversion wrappers (ppu_bfloat1622float2, ppu_float22bfloat162_rn, ppu_bfloat162float, ppu_float2bfloat16) in shared common headers, affecting runtime/JIT compile compatibility across kernels. Independently, cpp-combine is affected since csrc/impls/combine.cuh and csrc/impls/combine_prologue.cuh switch combine/prologue math paths from raw intrinsics to those wrappers, changing combine-phase kernel implementation details."
+    },
+    "run_number": 39
+  },
+  "pending_run_id": 51364278860,
+  "reviewers": {
+    "cpp-api-runtime-jit": 340404662,
+    "cpp-prefetch-grad-reduce": 340404662
+  }
+}
