@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "family": "m890p-nodes8",
+  "provenance": {
+    "source_revision": "f420a314e741b08dabd68427e728076ea85beca9",
+    "source_case_count": 1
+  },
+  "explicit_cases": [
+    {
+      "id": "perf-perf_M890P_cx8-multi_nodes8-a6f387f90b1c4be9",
+      "name": "test_ppu_benchcomm_M890P_cx8_experts896_hiddensize3584_ranks64_nodes8_topk16_ratio1p0_sms39",
+      "nodes": 8,
+      "processes_per_node": 8,
+      "check": "exit_code",
+      "cmd": "torchrun --nnodes=\"${NNODES}\" --node_rank=\"${NODE_RANK}\" --nproc_per_node=8 --master_addr=\"${MASTER_ADDR}\" --master_port 34567 -m benchmarks.bench_comm --ep ${EP_SIZE} --experts 896 --hidden 3584 --topk 16 --unbalance-ratio 1.0 --num-sms 39 --warmup 20",
+      "source_row": 1
+    }
+  ]
+}
