@@ -260,9 +260,10 @@ prefetch_ltoki_jit_options() {
         throw std::runtime_error(
             "MOONEP_ENABLE_PREFETCH_LTOKI cannot find liblt_oki_device_simt.a");
 
-    std::string flags = jit::format(
-        "-rdc=true -DMOONEP_HAS_LTOKI_DEVICE -I %s -I %s",
-        include_dir.c_str(), target_include_dir.c_str());
+    std::string flags = "-rdc=true -DMOONEP_HAS_LTOKI_DEVICE";
+    if (jit::Toolchain::sdk_home != root)
+        flags += jit::format(" -I %s", (jit::Toolchain::sdk_home / "include").c_str());
+    flags += jit::format(" -I %s -I %s", include_dir.c_str(), target_include_dir.c_str());
     if (jit::get_env<int>("MOONEP_JIT_DEBUG") != 0)
         flags += " -DMOONEP_LTOKI_DEBUG";
     return {std::move(flags), {device_library}};
