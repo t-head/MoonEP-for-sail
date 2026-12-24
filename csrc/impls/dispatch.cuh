@@ -52,11 +52,9 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
     constexpr int ZERO_WARP = BuildDedupMap ? DedupBuilderWarps : 0;
     constexpr int FIRST_DATA_WARP = ZERO_WARP + PaddingWarps;
     constexpr int token_stride = NumSms * DataWarps;
-    // On EP8, long bulk transfers amortize the atomic per row. Keep the
-    // static grid stride for short sequences and the vectorized fallback.
+    // Use the rank-local counter for every aligned PPU bulk transfer.
 #ifdef MOONEP_HAS_PPU_BULK
-    constexpr bool dynamic_rows =
-        R == 8 && S >= 4096 && H >= 1024 && H_BYTES % MOONEP_BULK_BYTES == 0;
+    constexpr bool dynamic_rows = H_BYTES % MOONEP_BULK_BYTES == 0;
 #else
     constexpr bool dynamic_rows = false;
 #endif
