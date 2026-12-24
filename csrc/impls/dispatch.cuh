@@ -30,7 +30,7 @@ __device__ constexpr int MOONEP_INT32_MAX = 0x7FFFFFFF;
 
 template <int H, int R, int S, int K, int ZeroGroups, int NvS, int NvSPadded,
           int MetaStride, int SrcInfoOff, int NumSms, int DataWarps,
-          int DedupBuilderWarps, int PaddingWarps, bool WithWeights,
+          int DedupBuilderWarps, int PaddingWarps, int PeerTile, bool WithWeights,
           bool BuildDedupMap, bool PdlTrigger>
 __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                               char* hidden_buf,              // bf16 [R*NvSPadded, H]
@@ -52,7 +52,8 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
     constexpr int ZERO_WARP = BuildDedupMap ? DedupBuilderWarps : 0;
     constexpr int FIRST_DATA_WARP = ZERO_WARP + PaddingWarps;
     constexpr int token_stride = NumSms * DataWarps;
-    // Use the rank-local counter for every aligned PPU bulk transfer.
+    constexpr bool group_peers = PeerTile > 0;
+    // All bulk transfers use the rank-local counter, with or without peer grouping.
 #ifdef MOONEP_HAS_PPU_BULK
     constexpr bool dynamic_rows = H_BYTES % MOONEP_BULK_BYTES == 0;
 #else
@@ -81,7 +82,20 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
         // two apart. Rows that are not a 512 B multiple (the small-H unit tests)
         // keep the per-lane int4 broadcast. Both are warp-uniform in n_rows and
         // the destination set, which is what lets the bulk path stay collective.
-        for (int s = bidx * DataWarps + data_warp; s < S;) {
+
+        // Keep adjacent tickets on the same peers for a tile of tokens.
+        // Seven passes target one peer each on EP8. Stripe the 15 remote
+        // offsets on EP16 over the same passes to limit repeated reads.
+        constexpr int passes = group_peers ? 7 : 1;
+        constexpr int tile = group_peers ? PeerTile : 1;
+        if constexpr (group_peers) {
+            static_assert(dynamic_rows && (R == 8 || R == 16) && S % PeerTile == 0);
+            static_assert(!WithWeights || BuildDedupMap);
+        }
+
+        for (int work = bidx * DataWarps + data_warp; work < S * passes;) {
+            const int phase = (work / tile) % passes;
+            const int s = group_peers ? (work / (tile * passes)) * tile + work % tile : work;
             const int4* srow = reinterpret_cast<const int4*>(
                 hidden_sh + static_cast<long long>(s) * H_BYTES);
             const int sK = s * K;
@@ -96,7 +110,13 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                 const int raw = store_token ? dv : (-dv - 1);
                 const int drank = raw / NvS;
                 const int loff = raw - drank * NvS;
-                if (store_token) {
+                // Phase zero includes the next rank. A local row belongs to
+                // one phase only, spread across passes by its token index.
+                const int offset = (drank - rank - 1) & (R - 1);
+                const int local_phase = s % passes;
+                const int remote_phase = R == 16 ? offset % passes : offset;
+                const int owner = offset == R - 1 ? local_phase : remote_phase;
+                if (store_token && (!group_peers || phase == owner)) {
                     const long long drow =
                         static_cast<long long>(drank) * NvSPadded + loff;
 #ifdef MOONEP_HAS_PPU_BULK
@@ -124,16 +144,19 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
                 // extents are compile-time (H_BYTES % 512 == 0), so the group
                 // count and the tail are constants and unroll cleanly.
                 //
-                // At EP8, H=3584 fits in one 14-chunk broadcast, avoiding a
+                // H=3584 fits in one 14-chunk broadcast on the tuned paths, avoiding a
                 // second traversal of the destinations for a six-chunk tail.
                 constexpr int CHUNK_I4 = MOONEP_BULK_BYTES / 16;
                 constexpr int NCHUNK = ROW_I4 / CHUNK_I4;
-                constexpr int BULK_UNROLL = R == 8 && NCHUNK == 14 ? NCHUNK : 8;
+                constexpr int BULK_UNROLL =
+                    (R == 8 || group_peers) && NCHUNK == 14 ? NCHUNK : 8;
                 constexpr int NGROUP = NCHUNK / BULK_UNROLL;
                 constexpr int NTAIL = NCHUNK % BULK_UNROLL;
 
                 #pragma unroll
                 for (int g = 0; g < NGROUP; ++g) {
+                    if (group_peers && n_rows == 0)
+                        break;
                     const int base = g * BULK_UNROLL * CHUNK_I4;
                     uint4 v[BULK_UNROLL];
                     #pragma unroll
@@ -179,13 +202,12 @@ __global__ void dispatch_impl(const char* hidden_sh,        // bf16 [S, H]
             }
             __syncwarp();
             if constexpr (dynamic_rows) {
-                // After the first grid stride, let idle warps take the next
-                // token. Peer writes can finish at very different rates even
-                // when the warps have the same number of rows to send.
+                // After the first grid stride, claim the next token or
+                // (tile, peer, token) item as soon as this warp is ready.
                 const int ticket = lane == 0 ? atom_add_relaxed_gpu_s32(next_row, 1) : 0;
-                s = token_stride + __shfl_sync(0xffffffff, ticket, 0);
+                work = token_stride + __shfl_sync(0xffffffff, ticket, 0);
             } else {
-                s += token_stride;
+                work += token_stride;
             }
         }
     }
