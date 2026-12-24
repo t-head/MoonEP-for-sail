@@ -21,21 +21,37 @@ inline constexpr int kDispatchDataWarps = 6;
 
 struct DispatchWarpConfig {
     int data, builders, padding;
+    int peer_tile = 0;  // Tokens per peer pass. Zero keeps a single broadcast.
 };
 
 inline DispatchWarpConfig dispatch_warps(int H, int R, int S, int K,
-                                          int zero_groups, int num_sms) {
-    // Measured on M890P. At small grids use more warps per CTA for all
-    // three tasks so padding and dedup keep up with the peer writes.
-    // There are two padding ranges per local expert. Keep the 32-warp
-    // launch and the other tuned configurations specific to ppu_15.
+                                          int zero_groups, int num_sms,
+                                          bool single_pass_weights) {
+    // Measured on M890P. Keep the tuned configurations specific to ppu_15.
+    // There are two padding ranges per local expert.
+    if (R == 16 && S == 8192 && H == 3584 && K == 16 && zero_groups == 2 * (896 / 16) &&
+        (num_sms == 16 || num_sms == 32) && !single_pass_weights &&
+        jit::device_runtime->get_arch_pair() == std::pair{8, 9})
+        return {num_sms == 16 ? 16 : 6, 4, 1, 1024};
+
     if (R == 8 && S == 8192 && H == 3584 && K == 16 && zero_groups == 2 * (896 / 8) &&
-        (num_sms == 8 || num_sms == 10 || num_sms == 12) &&
+        (num_sms == 8 || num_sms == 10 || num_sms == 12 || num_sms == 16 ||
+         num_sms == 24 || num_sms == 32 || num_sms == 39) &&
         jit::device_runtime->get_arch_pair() == std::pair{8, 9}) {
         switch (num_sms) {
             case 8:  return {20, 8, 4};
             case 10: return {16, 8, 4};
             case 12: return {12, 8, 3};
+            case 16:
+            case 24:
+                if (!single_pass_weights)
+                    return {num_sms == 16 ? 20 : 12, 4, 1, 8192};
+                break;
+            case 32:
+            case 39:
+                if (!single_pass_weights)
+                    return {num_sms == 32 ? 7 : kDispatchDataWarps, 4, 1, 2048};
+                break;
         }
     }
     return {kDispatchDataWarps, kDedupBuilderWarps, 1};
@@ -75,11 +91,11 @@ public:
             "\n"
             "static void __instantiate_kernel() {\n"
             "    auto ptr = reinterpret_cast<void*>(\n"
-            "        &dispatch_impl<%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %s, %s, %s>);\n"
+            "        &dispatch_impl<%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %s, %s, %s>);\n"
             "}\n",
             args.H, args.R, args.S, args.K, args.zero_groups, args.NvS, args.NvS_padded,
             args.meta_stride, args.src_info_off, args.num_sms,
-            args.warps.data, args.warps.builders, args.warps.padding,
+            args.warps.data, args.warps.builders, args.warps.padding, args.warps.peer_tile,
             args.with_weights ? "true" : "false",
             args.build_dedup_map ? "true" : "false",
             args.pdl_trigger ? "true" : "false");
@@ -115,7 +131,9 @@ inline void launch_dispatch(const void* hidden_sh, void* hidden_buf,
 
     pdl_trigger = false;
 
-    const auto warps = dispatch_warps(H, R, S, K, zero_groups, num_sms);
+    // Saved-plan weights are scattered by the data warps, once per slot.
+    const auto warps = dispatch_warps(H, R, S, K, zero_groups, num_sms,
+                                      with_weights && !build_dedup_map);
     const int num_warps = warps.data + warps.padding + (build_dedup_map ? warps.builders : 0);
     MOONEP_HOST_ASSERT(num_warps <= 32);
     const int num_threads = num_warps * 32;

@@ -121,6 +121,21 @@ SMALL_GRID_DISPATCH_CASES = [
     for sms in (8, 10, 12)
 ]
 
+# Biased routes exercise both empty peer groups and duplicate destinations.
+GROUPED_DISPATCH_CASES = [
+    replace(
+        EP8_DISPATCH_CASE,
+        name=f"e896_h3584_k16_s8192_{ranks}rank_{sms}sm",
+        epn=896 // ranks,
+        num_sms=sms,
+        routing="biased",
+        bias_ratio=1.0,
+        min_R=ranks,
+        max_R=ranks,
+    )
+    for ranks, sms in ((8, 16), (8, 24), (8, 39), (16, 16), (16, 32))
+]
+
 ZERO_FILL_CASES = [
     # Each active segment has more than a warp of padding and a partial tail.
     KernelCase(
@@ -184,6 +199,7 @@ SAVED_PLAN_CASES = [
         max_R=8,
     ),
     *SMALL_GRID_DISPATCH_CASES,
+    *GROUPED_DISPATCH_CASES,
 ]
 
 LARGE_DISPATCH_CASES = [
