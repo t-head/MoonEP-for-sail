@@ -71,6 +71,9 @@ void launch_combine_cxx(at::Tensor output, at::Tensor output_sk,
                         int64_t NvS, int64_t NvS_padded, int64_t meta_stride,
                         int64_t num_sms, int64_t rank, int64_t weights_off,
                         int64_t barrier_off, bool with_weights, bool pdl_launch) {
+    TORCH_CHECK(bar.numel() == 2 && bar.scalar_type() == at::kInt && bar.is_contiguous() &&
+                bar.device() == output.device(),
+                "combine requires two contiguous int32 words for the grid barrier and row counter");
     moonep::launch_combine(
         output.data_ptr(), output_sk.data_ptr(), hidden.data_ptr(),
         meta.data_ptr(), dst.data_ptr(), bar.data_ptr(),
