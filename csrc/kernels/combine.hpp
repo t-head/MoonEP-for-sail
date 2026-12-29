@@ -38,7 +38,7 @@ public:
     struct Args {
         int H, R, S, K, NvS, NvS_padded, meta_stride, num_sms;
         int num_threads, stages, bulk_u;
-        bool with_weights, pdl_launch, dynamic_rows;
+        bool with_weights, pdl_launch, tuned_reads;
 
         void* output;
         int* output_sk;
@@ -65,7 +65,7 @@ public:
             args.meta_stride, args.num_sms, args.num_threads, args.stages,
             args.with_weights ? "true" : "false",
             args.pdl_launch ? "true" : "false", args.bulk_u,
-            args.dynamic_rows ? "true" : "false");
+            args.tuned_reads ? "true" : "false");
     }
 
     static void launch_impl(const jit::KernelHandle& kernel,
@@ -167,23 +167,28 @@ inline void launch_combine(void* output, void* output_sk, const void* hidden,
     // H=3584 leaves ~3 CTAs per SM, and this path's whole defence against the
     // remote load latency is having many warps resident. Request none.
     const bool ppu_bulk = jit::Toolchain::is_ppu and (H * 2) % 512 == 0;
-    // The EP8 schedule was measured on M890P. Preserve the original
-    // static schedule if either of the manual tuning knobs is set.
-    const bool dynamic_rows =
-        ppu_bulk && R == 8 && S == 8192 && H == 3584 && K == 16 &&
-        num_sms >= 8 && num_sms <= 39 &&
+    // Only the read widths and warp counts are shape-specific. Manual
+    // overrides select the generic reader and keep dynamic row scheduling.
+    const bool tuned_reads =
+        ppu_bulk && S == 8192 && H == 3584 && K == 16 &&
+        ((R == 8 && num_sms >= 8 && num_sms <= 39) || (R == 16 && num_sms == 32)) &&
         jit::device_runtime->get_arch_pair() == std::pair{8, 9} &&
         jit::get_env<int>("MOONEP_COMBINE_THREADS") <= 0 &&
         jit::get_env<int>("MOONEP_COMBINE_BULK_UNROLL") <= 0;
-    // At 8 and 12 SMs, load half a row from up to eight peers per warp.
-    // At 16 SMs, load two whole rows. Both schedules need 512 threads
-    // per CTA to stay within the register budget.
-    const bool half_row = dynamic_rows && (num_sms == 8 || num_sms == 12);
-    const bool full_row = dynamic_rows && (num_sms == 16 || num_sms >= 24);
-    // Limit concurrent readers on skewed routes to 16, 14 and 11 warps
-    // per CTA at 24, 32 and 39 SMs. Other small grids keep 32 warps.
-    const int num_threads = (half_row || full_row)
-        ? 32 * std::min(16, 448 / num_sms) : combine_num_threads(H, ppu_bulk);
+    // EP8 uses half rows on small grids. Both EP16 at 32 SMs and EP8
+    // at 16 SMs issue two whole rows per data warp before accumulating.
+    const bool half_row = tuned_reads && (num_sms == 8 || num_sms == 12);
+    const bool full_row = tuned_reads && (num_sms == 16 || num_sms >= 24);
+    int num_threads;
+    if (tuned_reads && R == 16) {
+        // Limit outstanding peer reads on skewed routes. Backward adds
+        // dedicated weight warps to keep the same number of data warps.
+        num_threads = 32 * (6 + (with_weights ? 2 : 0));
+    } else if (half_row || full_row) {
+        num_threads = 32 * std::min(16, 448 / num_sms);
+    } else {
+        num_threads = combine_num_threads(H, ppu_bulk);
+    }
     const int bulk_u = half_row ? 7 : (full_row ? 14 : combine_bulk_unroll(R));
     // Only the staging paths split H across threads (H_PER_THR); the bulk path
     // deals 512 B chunks to warps and does not care.
@@ -196,7 +201,7 @@ inline void launch_combine(void* output, void* output_sk, const void* hidden,
         .H = H, .R = R, .S = S, .K = K, .NvS = NvS, .NvS_padded = NvS_padded,
         .meta_stride = meta_stride, .num_sms = num_sms,
         .num_threads = num_threads, .stages = stages, .bulk_u = bulk_u,
-        .with_weights = with_weights, .pdl_launch = pdl_launch, .dynamic_rows = dynamic_rows,
+        .with_weights = with_weights, .pdl_launch = pdl_launch, .tuned_reads = half_row || full_row,
         .output = output,
         .output_sk = static_cast<int*>(output_sk),
         .hidden = hidden,

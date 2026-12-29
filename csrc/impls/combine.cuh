@@ -114,9 +114,9 @@ __device__ __forceinline__ void combine_half_row(
         output_sk[slot] = weight;
 }
 
-// EP8 at 16 SMs needs two source rows in flight per warp. Keep this path
-// separate so that the 1024-thread kernels stay within their register budget.
-template <int H, int K, int NvS, int NvSPadded, int BulkU>
+// Read two primary rows per warp before accumulating. Keep this path
+// separate so the 1024-thread kernels stay within their register budget.
+template <int H, int R, int K, int NvS, int NvSPadded, int BulkU>
 __device__ __forceinline__ void combine_paired_rows(float (&acc)[BulkU][8],
                                                     const __ppu_bfloat16* hidden,
                                                     const int* dst, int rank) {
@@ -127,7 +127,7 @@ __device__ __forceinline__ void combine_paired_rows(float (&acc)[BulkU][8],
 
     // Encode locality in the sign bit so one shuffle gives
     // every lane the padded row and the correct load type.
-    static_assert(NvSPadded <= 0x7fffffff / 8);
+    static_assert(NvSPadded <= 0x7fffffff / R);
     const int peer = dv / NvS;
     const int row_id = dv + peer * (NvSPadded - NvS);
     const int code = peer == rank ? ~row_id : row_id;
@@ -176,21 +176,30 @@ __device__ __forceinline__ void combine_paired_rows(float (&acc)[BulkU][8],
 
 template <int H, int R, int S, int K, int NvS, int NvSPadded, int MetaStride,
           int NumSms, int NumThreads, int Stages, bool WithWeights, bool PdlLaunch,
-          int BulkU = 1, bool DynamicRows = false>
-__global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
-                             int* output_sk,                  // int32 view of fp32 [S, K]
-                             const __ppu_bfloat16* hidden,     // bf16 [R*NvSPadded, H]
-                             int* meta,                       // int32 [R*MetaStride]
-                             const int* dst,                  // int32 [S*K]
-                             int* bar,                        // int32 [2] grid barrier, next row
-                             int rank, int weights_off, int barrier_off) {
+          int BulkU = 1, bool TunedReads = false>
+__global__ __launch_bounds__(NumThreads)
+void combine_impl(__ppu_bfloat16* output,       // bf16 [S, H]
+                  int* output_sk,               // int32 view of fp32 [S, K]
+                  const __ppu_bfloat16* hidden, // bf16 [R*NvSPadded, H]
+                  int* meta,                    // int32 [R*MetaStride]
+                  const int* dst,               // int32 [S*K]
+                  int* bar,                     // int32 [2] grid barrier, next row
+                  int rank, int weights_off, int barrier_off) {
     constexpr int H_PER_THR = H / NumThreads;
     constexpr int H_BYTES = H * static_cast<int>(sizeof(__ppu_bfloat16));
-    constexpr bool HALF_ROW = DynamicRows && BulkU == 7;
-    constexpr bool PAIR_ROWS = DynamicRows && NumSms == 16 && BulkU == 14;
+    // Each warp can claim its next token independently on the bulk path.
+    // EP64/BulkU=2 stripes one token across eight warps, which must advance together.
+    constexpr int WARPS_PER_TOKEN = (R == 64 && BulkU == 2) ? 8 : 1;
+#ifdef MOONEP_HAS_PPU_BULK
+    constexpr bool DYNAMIC_ROWS = H_BYTES % MOONEP_BULK_BYTES == 0 && WARPS_PER_TOKEN == 1;
+#else
+    constexpr bool DYNAMIC_ROWS = false;
+#endif
+    constexpr bool HALF_ROW = TunedReads && BulkU == 7;
+    constexpr bool PAIR_ROWS = TunedReads && BulkU == 14 && (R == 16 || NumSms == 16);
     // With a full 14-chunk row in flight, reserve two warps to gather
     // weights concurrently. The remaining warps pull hidden rows.
-    constexpr int WEIGHT_WARPS = DynamicRows && WithWeights && BulkU == 14 ? 2 : 0;
+    constexpr int WEIGHT_WARPS = TunedReads && WithWeights && BulkU == 14 ? 2 : 0;
     const int tid = static_cast<int>(threadIdx.x);
 
     // smem: Stages row buffers for the cp.async pipeline.
@@ -199,7 +208,7 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
 
     // Reuse the entry barrier to publish a fresh local ticket counter on
     // every launch, including graph replay. No extra grid sync is needed.
-    if constexpr (DynamicRows) {
+    if constexpr (DYNAMIC_ROWS) {
         if (blockIdx.x == 0 && tid == 0)
             bar[1] = 0;
     }
@@ -236,13 +245,8 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
         constexpr int NCHUNK = H / CHUNK_BF16;
         constexpr int NWARPS = NumThreads / 32;
         const int warp = tid >> 5;
-        // Only the validated EP64/BulkU=2 specialization uses chunk striping.
-        // Every other R/BulkU combination keeps the original one-warp-per-token
-        // schedule, including an explicitly forced BulkU=2 at smaller EP sizes.
-        constexpr int WARPS_PER_TOKEN = (R == 64 and BulkU == 2) ? 8 : 1;
         static_assert(NWARPS > WEIGHT_WARPS);
         static_assert((NWARPS - WEIGHT_WARPS) % WARPS_PER_TOKEN == 0);
-        static_assert(!DynamicRows || WARPS_PER_TOKEN == 1);
         constexpr int TOKEN_GROUPS = (NWARPS - WEIGHT_WARPS) / WARPS_PER_TOKEN;
         const int token_group = warp / WARPS_PER_TOKEN;
         const int chunk_warp = warp % WARPS_PER_TOKEN;
@@ -257,14 +261,19 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
         // different times, so let each free warp claim its next whole row.
         // Keep the static increment in the loop header. Moving it into
         // the body increases register pressure at H=7168 on M890P.
-        const int start = DynamicRows ? static_cast<int>(blockIdx.x) * TOKEN_GROUPS : s_beg;
-        const int end = DynamicRows ? S : s_end;
-        for (int s = start + token_group; s < end; s += DynamicRows ? 0 : TOKEN_GROUPS) {
+        const int start = DYNAMIC_ROWS ? static_cast<int>(blockIdx.x) * TOKEN_GROUPS : s_beg;
+        const int end = DYNAMIC_ROWS ? S : s_end;
+        for (int s = start + token_group; s < end; s += DYNAMIC_ROWS ? 0 : TOKEN_GROUPS) {
             if constexpr (WEIGHT_WARPS > 0) {
                 if (token_group >= TOKEN_GROUPS)
                     break;
             }
             const int sK = s * K;
+            // Make the last partial window a compile-time constant. With
+            // BulkU=8 and H=7168, a runtime tail spills at 1024 threads.
+            constexpr int CHUNK_UNROLL =
+                BulkU == 8 && NCHUNK % BulkU != 0 ? (NCHUNK + BulkU - 1) / BulkU : 1;
+            #pragma unroll CHUNK_UNROLL
             for (int c0 = chunk_warp * BulkU; c0 < NCHUNK;
                  c0 += WARPS_PER_TOKEN * BulkU) {
                 float acc[BulkU][8];
@@ -278,7 +287,7 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
                     combine_half_row<H, R, K, NvS, NvSPadded, MetaStride, BulkU, WithWeights>(
                         acc, hidden, dst, meta, output_sk, rank, weights_off, c0, sK);
                 } else if constexpr (PAIR_ROWS) {
-                    combine_paired_rows<H, K, NvS, NvSPadded, BulkU>(acc, hidden, dst + sK, rank);
+                    combine_paired_rows<H, R, K, NvS, NvSPadded, BulkU>(acc, hidden, dst + sK, rank);
                 } else {
                     for (int k = 0; k < K; ++k) {
                         const int dv = dst[sK + k];
@@ -335,7 +344,7 @@ __global__ void combine_impl(__ppu_bfloat16* output,          // bf16 [S, H]
                                      + static_cast<long long>(c) * CHUNK_BF16, o);
                 }
             }
-            if constexpr (DynamicRows) {
+            if constexpr (DYNAMIC_ROWS) {
                 const int ticket = (tid & 31) == 0 ? atom_add_relaxed_gpu_s32(bar + 1, 1) : 0;
                 s = NumSms * TOKEN_GROUPS + __shfl_sync(0xffffffff, ticket, 0);
             }

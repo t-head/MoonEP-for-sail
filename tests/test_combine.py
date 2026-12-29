@@ -92,6 +92,16 @@ LARGE_COMBINE_CASES = [
         min_R=8,
         max_R=8,
     ),
+    KernelCase(
+        "e896_h3584_k16_s8192_16rank",
+        S=8192,
+        K=16,
+        epn=56,
+        H=3584,
+        num_sms=32,
+        min_R=16,
+        max_R=16,
+    ),
 ]
 
 
@@ -368,12 +378,37 @@ def test_combine_large_hidden_stride_identity(dist_env, case):
     ref = (hidden.float() * case.K).to(torch.bfloat16)
     assert_close_all_ranks(f"{case.name} combine", output, ref, rank, R)
 
-    # Poison the row counter before plan reuse. Weighted EP8 launches
-    # have fewer data warps and still need to write every row and weight.
+    # Poison the row counter before plan reuse. Weighted launches must
+    # still write every row and weight when some warps gather weights.
     ctx["combine_counters"][1].fill_(case.S)
     weighted, gathered = _combine_full(ctx, case, plan, hidden_user, weights_user)
     assert_tensor_equal_all_ranks(f"{case.name} hidden", weighted, output, rank, R)
     assert_tensor_equal_all_ranks(f"{case.name} weights", gathered, weights, rank, R)
+
+
+@pytest.mark.parametrize("bulk_u", [None, 7, 14])
+def test_combine_dynamic_rows(dist_env, monkeypatch, bulk_u):
+    rank, R = dist_env
+    # An uneven tail and more tokens than data warps require repeated claims.
+    # Manual unroll factors must not select the model-specific readers.
+    case = KernelCase("dynamic_rows", S=1025, K=4, epn=16, H=768, num_sms=7)
+    monkeypatch.delenv("MOONEP_COMBINE_THREADS", raising=False)
+    monkeypatch.delenv("MOONEP_COMBINE_BULK_UNROLL", raising=False)
+    if bulk_u is not None:
+        monkeypatch.setenv("MOONEP_COMBINE_THREADS", "128")
+        monkeypatch.setenv("MOONEP_COMBINE_BULK_UNROLL", str(bulk_u))
+    ctx = init_case(case, R)
+    hidden, weights, _, _, _, plan, hidden_user, weights_user = _dispatch_inputs(ctx, case, rank, R)
+    counter = ctx["combine_counters"][1]
+    # EP64's default striped reader does not use the row counter.
+    expected = case.S + 1 if R == 64 and bulk_u is None else case.S
+    for weighted in (False, True):
+        counter.fill_(case.S + 1)
+        output, gathered = _combine_full(ctx, case, plan, hidden_user, weights_user if weighted else None)
+        assert_all_ranks(counter.item() == expected, rank, R, "combine row counter")
+        assert_close_all_ranks("dynamic rows", output, (hidden.float() * case.K).bfloat16(), rank, R)
+        if weighted:
+            assert_tensor_equal_all_ranks("dynamic rows weights", gathered, weights, rank, R)
 
 
 @pytest.mark.parametrize("num_sms", [8, 12, 16])
