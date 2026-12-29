@@ -1,0 +1,24 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "master",
+    "head_sha": "9b8832420048ba47ed7ba45cfb2d338fb3e8c5e0",
+    "input_fingerprint": "a63bd965af2a00f005daf5aec4be639224de7bc2f1bd557a1bb3637890f466cc",
+    "omitted_patches": [],
+    "pr_number": 28,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "cpp-combine",
+        "cpp-api-runtime-jit"
+      ],
+      "reason": "Primary is cpp-combine: csrc/impls/combine.cuh rewrites combine kernel behavior with dynamic row scheduling (DynamicRows), new half-row/paired-row peer-read paths, altered weight-gather warp allocation, and row-ticket claiming via bar[1]; csrc/kernels/combine.hpp adds combine launch policy for 8\u201339 SM EP8 (threads/bulk_u selection, dynamic_rows flag) and JIT instantiation changes for this combine specialization; moonep/combine.py now passes combine_counters; tests/test_combine.py adds small-grid and row-counter-reuse coverage for combine correctness. Secondary is cpp-api-runtime-jit because the runtime/API contract changed: csrc/bindings.cu adds TORCH_CHECK requiring two contiguous int32 barrier words, and moonep/api.py changes context allocation from grid_sync_bar(1) to combine_counters(2) while preserving shared barrier slicing."
+    },
+    "run_number": 46
+  },
+  "pending_run_id": 52473152359,
+  "reviewers": {
+    "cpp-api-runtime-jit": 335834228,
+    "cpp-combine": 335834228
+  }
+}
