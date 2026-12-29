@@ -55,7 +55,11 @@ bytes divided by time; route weights are negligible and ignored):
   prologue = (2 * dup_group_count + dup_loff_count) * H * 2  (read primary +
              duplicates, write primary)
 
-Planning is run once per config to populate `dst` and src_info. Fresh forward
+Each operator captures ``--iters`` launches in one CUDA graph. Planning
+replays the graph twice to absorb initial rank skew and times the second
+replay. All other operators replay once. Times are reported per launch.
+
+After timing, planning runs once to populate `dst` and src_info. Fresh forward
 dispatch materializes the plan-owned dedup structures with its builder warps
 (time included in dispatch_fwd) and zero-fills padding with the zero warp.
 Saved-plan backward dispatch reuses the existing dedup structures. The
@@ -127,62 +131,65 @@ def setup():
 _TIMING_DETAIL = False
 
 
-def time_gpu_op(launch_fn, warmup, iters, group, cudagraph=True, label=""):
-    """Run launch_fn() warmup+iters times; return cross-rank mean per-iter us.
+def time_gpu_op(launch_fn, warmup, iters, group, cudagraph=True, label="",
+                *, warmup_replay=False):
+    """Return the cross-rank mean in microseconds per launch.
 
-    Pure GPU-side timing: no host syncs inside the loop. The kernel's own
-    cross-rank barrier serializes successive calls. Each rank in `group`
-    measures its own mean; we all_gather those and return the subgroup average.
-
-    Each iteration gets its own CUDA event pair, and the first iteration is
-    discarded (as DeepEP's bench() does). Every one of these kernels opens with a
-    cross_rank_barrier, and the preceding dist.barrier() only aligns the *hosts*,
-    so the first iteration additionally absorbs whatever GPU-side rank skew is
-    left over -- charging that one-time cost to the average would understate
-    throughput by an amount that depends on `iters`. Per-iteration events also
-    make the spread visible; pass --timing-detail to print it.
-
-    cudagraph=True (default): capture a single launch and replay it `iters`
-    times, which keeps the per-launch Python overhead (JIT orchestration, arg
-    marshalling) out of the measurement while still allowing one event pair per
-    iteration. Cooperative launch and the cross-rank NVLink barrier are
-    capturable; output tensors are freshly allocated each round and the replay
-    reuses the captured addresses.
-    cudagraph=False: eager loop (includes host launch overhead).
+    Graph timing follows MoonEP's bench_comm: one event pair spans all
+    `iters` launches in a replay. Planning requests one extra replay before
+    the measured one. Eager mode keeps per-launch events and drops the
+    first sample when possible. Warmup counts individual calls in both modes.
     """
+    if iters < 1:
+        raise ValueError("iters must be positive")
+
     for _ in range(warmup):
         launch_fn()
     torch.cuda.synchronize()
     dist.barrier(group=group)
 
-    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
-    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    samples = iters
+    if cudagraph:
+        samples = 2 if warmup_replay else 1
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(samples)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(samples)]
 
     if cudagraph:
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            launch_fn()
+            for _ in range(iters):
+                launch_fn()
         torch.cuda.synchronize()
         dist.barrier(group=group)
-        for i in range(iters):
-            starts[i].record()
+        for start, end in zip(starts, ends):
+            start.record()
             g.replay()
-            ends[i].record()
+            end.record()
+        ends[-1].synchronize()
+        local_us = starts[-1].elapsed_time(ends[-1]) / iters * 1e3
+
+        if _TIMING_DETAIL and label and dist.get_rank(group=group) == 0:
+            detail = ""
+            if warmup_replay:
+                first_us = starts[0].elapsed_time(ends[0]) / iters * 1e3
+                detail = f"first={first_us:9.2f}  "
+            print(f"    [{label:<22}] {detail}mean={local_us:9.2f}  "
+                  f"launches={iters}  replays={samples}", flush=True)
     else:
         for i in range(iters):
             starts[i].record()
             launch_fn()
             ends[i].record()
-    torch.cuda.synchronize()
+        torch.cuda.synchronize()
 
-    per_iter = [s.elapsed_time(e) * 1e3 for s, e in zip(starts, ends)]
-    timed = per_iter[1:] if len(per_iter) > 1 else per_iter
-    local_us = sum(timed) / len(timed)
+        per_iter = [s.elapsed_time(e) * 1e3 for s, e in zip(starts, ends)]
+        timed = per_iter[1:] if len(per_iter) > 1 else per_iter
+        local_us = sum(timed) / len(timed)
 
-    if _TIMING_DETAIL and label and dist.get_rank(group=group) == 0:
-        print(f"    [{label:<22}] first={per_iter[0]:9.2f}  "
-              f"mean={local_us:9.2f}  min={min(timed):9.2f}  max={max(timed):9.2f}"
-              f"  first/mean={per_iter[0] / local_us:5.2f}x", flush=True)
+        if _TIMING_DETAIL and label and dist.get_rank(group=group) == 0:
+            print(f"    [{label:<22}] first={per_iter[0]:9.2f}  "
+                  f"mean={local_us:9.2f}  min={min(timed):9.2f}  max={max(timed):9.2f}"
+                  f"  first/mean={per_iter[0] / local_us:5.2f}x", flush=True)
 
     world_size = dist.get_world_size(group=group)
     dev = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -229,7 +236,7 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, Hp,
 
     planning_us = time_gpu_op(
         _plan_call, warmup, iters, group,
-        cudagraph=cudagraph, label="planning",
+        cudagraph=cudagraph, label="planning", warmup_replay=True,
     )
 
     # Capture deduped `dst` plus src_info. The first forward dispatch below
@@ -613,9 +620,9 @@ def parse_args(argv=None):
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--num-sms", type=int, default=32)
     ap.add_argument("--timing-detail", action="store_true",
-                    help="Print per-operator first/mean/min/max iteration times, "
-                         "which shows how much one-time cross-rank skew the first "
-                         "iteration absorbs.")
+                    help="Print rank 0 per-launch times and graph replay counts, "
+                         "including the discarded planning replay. In eager mode "
+                         "print first/mean/min/max iteration times.")
     # Expert weight inner dim H' for compact [epn, H, Hp] proxy tensors.
     ap.add_argument("--hp", type=int, default=3072,
                     help="Expert weight inner dim H' (multiple of 128).")
