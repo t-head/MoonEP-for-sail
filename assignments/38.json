@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "master",
+    "head_sha": "a070ed68985884b6ab5cf85649c021b5f19fcc99",
+    "input_fingerprint": "15b63bd4cfa7a161d08adc7ac143b87e297dd70f8334af82d1623bbcfb041023",
+    "omitted_patches": [],
+    "pr_number": 38,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "other"
+      ],
+      "reason": "Changed file `benchmarks/bench_comm.py` is benchmark infrastructure (cataloged under `other`), not a phase kernel or API/runtime contract. The diff updates benchmark timing behavior in `time_gpu_op` (new `batch_graph` mode, batched graph capture/replay, replay normalization by `launches_per_replay`) and enables it for planning via the `time_gpu_op(..., batch_graph=True)` call. This alters measurement methodology for planning benchmarks only; no `csrc/` planning/dispatch/combine/prefetch implementation or `moonep/` wrapper behavior is changed."
+    },
+    "run_number": 42
+  },
+  "pending_run_id": 52433634516,
+  "reviewers": {
+    "other": 340404662
+  }
+}
